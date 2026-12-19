@@ -1,0 +1,8 @@
+company_name,company_website,website_title
+Acme Soft,acmesoft.test,Acme Soft
+Brew Cafe,https://brewcafe.test,Brew Cafe
+"=HYPERLINK(""http://evil.example"",""Nimbus"")",https://nimbuslabs.test/,Nimbus Labs
+Dead Site Pvt Ltd,https://deadsite.test,Dead Site
+Acme Soft Duplicate,https://www.acmesoft.test/,Acme Soft
+Social Only,https://www.facebook.com/someco,Social Only
+No Website Co,,No Website

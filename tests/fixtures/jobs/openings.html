@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Jobs Example - Openings</title>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {"@type": "Organization", "name": "Jobs Example"},
+      {
+        "@type": "JobPosting",
+        "title": "Python Developer",
+        "hiringOrganization": {"@type": "Organization", "name": "Acme Analytics"},
+        "identifier": {"@type": "PropertyValue", "value": "JOB-1001"},
+        "datePosted": "2026-12-10",
+        "validThrough": "2027-01-15",
+        "employmentType": "FULL_TIME",
+        "url": "https://jobs.example.test/jobs/python-developer-1001",
+        "jobLocation": {"@type": "Place", "address": {"addressLocality": "Bengaluru", "addressRegion": "Karnataka", "addressCountry": "IN"}},
+        "baseSalary": {"@type": "MonetaryAmount", "currency": "USD", "value": {"@type": "QuantitativeValue", "minValue": 90000, "maxValue": 120000, "unitText": "YEAR"}},
+        "description": "<p>Build <b>Python</b> data pipelines and scraping services.</p>"
+      },
+      {
+        "@type": "JobPosting",
+        "title": "Data Analyst",
+        "hiringOrganization": {"@type": "Organization", "name": "Northwind Retail"},
+        "identifier": "JOB-1002",
+        "datePosted": "2026-12-12",
+        "employmentType": "FULL_TIME",
+        "url": "https://jobs.example.test/jobs/data-analyst-1002",
+        "jobLocation": {"@type": "Place", "address": {"addressLocality": "Pune", "addressRegion": "Maharashtra", "addressCountry": "IN"}},
+        "baseSalary": {"@type": "MonetaryAmount", "currency": "USD", "value": 70000, "unitText": "YEAR"},
+        "description": "<p>SQL dashboards and pricing analytics for retail catalog.</p>"
+      },
+      {
+        "@type": "JobPosting",
+        "title": "Backend Engineer (Go)",
+        "hiringOrganization": {"@type": "Organization", "name": "Beta Systems"},
+        "identifier": {"@type": "PropertyValue", "value": "JOB-1003"},
+        "datePosted": "2026-12-15",
+        "employmentType": ["FULL_TIME", "CONTRACTOR"],
+        "url": "https://jobs.example.test/jobs/backend-engineer-go-1003",
+        "jobLocationType": "TELECOMMUTE",
+        "description": "<p>Design high-throughput APIs in Go and Postgres. Remote friendly.</p>"
+      },
+      {
+        "@type": "JobPosting",
+        "title": "=HYPERLINK(\"http://evil.example\",\"Remote Data Entry\")",
+        "hiringOrganization": {"@type": "Organization", "name": "DDE Corp"},
+        "identifier": "JOB-1004",
+        "datePosted": "2026-12-16",
+        "url": "https://jobs.example.test/jobs/remote-data-entry-1004",
+        "jobLocation": {"@type": "Place", "address": {"addressLocality": "Remote", "addressCountry": "IN"}},
+        "description": "<p>Entry level remote data entry role.</p>"
+      },
+      {
+        "@type": "JobPosting",
+        "title": "Marketing Manager",
+        "identifier": "JOB-BAD-1",
+        "datePosted": "2026-12-11",
+        "description": "<p>Missing hiringOrganization must be quarantined by JobRecord.</p>"
+      },
+      {
+        "@type": "JobPosting",
+        "title": "Senior Data Engineer",
+        "hiringOrganization": {"@type": "Organization", "name": "Gamma Labs"},
+        "identifier": "JOB-BAD-2",
+        "datePosted": "2026-12-13",
+        "url": "https://jobs.example.test/jobs/senior-data-engineer-bad",
+        "baseSalary": {"@type": "MonetaryAmount", "currency": "USD", "value": {"minValue": 150000, "maxValue": 90000, "unitText": "YEAR"}},
+        "description": "<p>Inverted salary range must be quarantined.</p>"
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <h1>Openings</h1>
+  <p>Offline fixture for the JSON-LD jobs adapter.</p>
+</body>
+</html>

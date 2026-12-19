@@ -1,0 +1,189 @@
+name: Daily Scrape
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+      timezone: "Asia/Kolkata"
+  workflow_dispatch:
+    inputs:
+      template:
+        description: "Template to run"
+        type: choice
+        default: ecommerce
+        # jobs and b2b_leads are intentionally not listed: their template.yaml
+        # files point at placeholder domains (jobs.example.test,
+        # leads.example.test) and would always yield zero rows live. Add them
+        # back once each template has a real target site.
+        options:
+          - ecommerce
+      keyword_group:
+        description: "Keyword group(s) from config/targets.yaml (comma separated, optional)"
+        type: string
+        default: ""
+      custom_keywords:
+        description: "Custom comma-separated keywords (overrides keyword_group)"
+        type: string
+        default: ""
+      formats:
+        description: "Output formats"
+        type: choice
+        default: "xlsx,csv"
+        options:
+          - "xlsx,csv"
+          - "xlsx,csv,parquet"
+          - "xlsx,csv,tsv,json,jsonl"
+          - "xlsx,csv,tsv,parquet,json,jsonl,ods"
+
+concurrency:
+  group: daily-scrape
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # Needed to list previous runs and download the silver-<template> artifact.
+  actions: read
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APP_ENV: production
+      LOG_LEVEL: INFO
+      DATA_DIR: data
+      # Scheduled runs have no inputs and fall back to ecommerce.
+      TEMPLATE: ${{ inputs.template || 'ecommerce' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra ods
+
+      - name: Lint (ruff)
+        run: uv run --no-sync ruff check .
+
+      - name: Format check (ruff)
+        run: uv run --no-sync ruff format --check .
+
+      - name: Type check (mypy)
+        run: uv run --no-sync mypy src tests
+
+      - name: Offline test gate (no network)
+        run: uv run --no-sync pytest --record-mode=none
+
+      - name: Resolve keyword selection
+        id: keywords
+        env:
+          KEYWORD_GROUP: ${{ inputs.keyword_group }}
+          CUSTOM_KEYWORDS: ${{ inputs.custom_keywords }}
+        run: |
+          uv run --no-sync python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          template = (os.environ.get("TEMPLATE") or "ecommerce").strip()
+          custom = [
+              part.strip()
+              for part in (os.environ.get("CUSTOM_KEYWORDS") or "").split(",")
+              if part.strip()
+          ]
+          requested = [
+              part.strip()
+              for part in (os.environ.get("KEYWORD_GROUP") or "").split(",")
+              if part.strip()
+          ]
+          if custom:
+              keywords = list(dict.fromkeys(custom))
+          elif requested:
+              config = yaml.safe_load(Path("config/targets.yaml").read_text(encoding="utf-8")) or {}
+              allowed = (config.get("keyword_groups") or {}).get(template) or []
+              unknown = [group for group in requested if group not in allowed]
+              if unknown:
+                  print(
+                      f"Unknown keyword_group(s) for {template}: {', '.join(unknown)}; "
+                      f"allowed: {', '.join(allowed)}",
+                      file=sys.stderr,
+                  )
+                  raise SystemExit(1)
+              keywords = list(dict.fromkeys(requested))
+          else:
+              keywords = []
+          print(f"keywords={','.join(keywords)}")
+          PY
+
+      # Silver state (data/silver/<template>.db) is persisted between runs as the
+      # silver-<template> artifact. Scan recent successful runs on this branch
+      # and restore the newest artifact; start empty if none exists.
+      - name: Restore Silver state from last successful run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # Fail closed: an API error must abort the job, never fall through to an
+          # empty DB (which would then be uploaded and wipe baseline/history).
+          # Start empty only when the API answers and no run holds the artifact.
+          set -euo pipefail
+          mkdir -p data/silver
+          artifact="silver-${TEMPLATE}"
+          run_ids=$(gh run list \
+            --workflow daily_scrape.yml \
+            --status success \
+            --branch "$BRANCH" \
+            --limit 20 \
+            --json databaseId \
+            --jq '.[].databaseId')
+          for id in $run_ids; do
+            count=$(gh api "repos/${GH_REPO}/actions/runs/${id}/artifacts" \
+              --jq "[.artifacts[] | select(.name == \"${artifact}\" and .expired == false)] | length")
+            if [ "$count" -gt 0 ]; then
+              gh run download "$id" --name "$artifact" --dir data/silver
+              echo "Restored $artifact from run $id"
+              ls -l data/silver
+              exit 0
+            fi
+            echo "Run $id has no live $artifact artifact; trying an older run"
+          done
+          echo "No previous $artifact artifact found; starting with an empty Silver DB"
+
+      - name: Run scrape pipeline (live)
+        id: scrape
+        env:
+          KEYWORDS: ${{ steps.keywords.outputs.keywords }}
+          FORMATS: ${{ inputs.formats || 'xlsx,csv' }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: |
+          uv run --no-sync scrape-tool run \
+            --template "$TEMPLATE" \
+            --keywords "$KEYWORDS" \
+            --formats "$FORMATS"
+
+      # scrape-tool run exits nonzero on aborted_gate or any pipeline error, so
+      # only a successful run's Silver DB is persisted.
+      - name: Upload Silver state
+        if: steps.scrape.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: silver-${{ env.TEMPLATE }}
+          path: data/silver/${{ env.TEMPLATE }}.db*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload Gold exports
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-${{ env.TEMPLATE }}-${{ github.run_id }}
+          path: data/gold/${{ env.TEMPLATE }}/
+          retention-days: 14
+          if-no-files-found: error

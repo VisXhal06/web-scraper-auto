@@ -1,0 +1,42 @@
+# Never commit data, secrets, or generated outputs
+.env
+.env.*
+!.env.example
+data/
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xls
+*.xlsb
+*.xlsx.tmp
+*.csv
+*.tsv
+*.parquet
+*.ods
+*.jsonl
+*.jsonl.gz
+*.log
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

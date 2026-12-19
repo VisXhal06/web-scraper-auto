@@ -1,0 +1,45 @@
+# Global runtime configuration shared by all templates.
+# Committed to Git: keep secrets out of this file (put them in .env).
+
+default_template: "ecommerce"
+
+# Keyword catalog shown by `scrape-tool select`, the Streamlit UI, and GitHub Actions.
+keyword_groups:
+  ecommerce:
+    - "fiction"
+    - "mystery"
+    - "poetry"
+    - "history"
+    - "travel"
+  jobs:
+    - "python developer"
+    - "data analyst"
+    - "backend engineer"
+    - "machine learning"
+    - "devops"
+  b2b_leads:
+    - "saas agency"
+    - "textile supplier"
+    - "fintech startup"
+    - "logistics company"
+
+export:
+  available_formats: ["xlsx", "csv", "tsv", "parquet", "json", "jsonl", "ods"]
+  default_formats: ["xlsx", "csv"]
+  base_name: "central_catalog"
+
+# Runtime limits (zero-cost defaults; CLI flags / template settings can override).
+limits:
+  max_pages: 5
+  min_delay_s: 1.5
+  impersonate: "chrome"
+  user_agent_token: "DataCatalogBot"
+  bronze_retention_days: 7
+  queue_retention_days: 14
+  dead_letter_retention_days: 30
+
+# Optional default delivery settings (documented for the ₹0 deployment workflow).
+delivery:
+  github_artifacts_retention_days: 14
+  schedule_cron: "0 6 * * *"        # daily 06:00 Asia/Kolkata
+  schedule_timezone: "Asia/Kolkata"

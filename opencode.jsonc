@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Build-time only. Pin the model here so swapping free providers is a one-line edit.
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "permissions": [
+    // Never let a hosted model read local secrets. Last matching rule wins.
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" }
+  ],
+  "mcp": {
+    "servers": {
+      "playwright": {
+        "type": "local",
+        "command": ["npx", "-y", "@playwright/mcp@latest"],
+        // Disabled by default to save prompt tokens. Set false only for initial
+        // DOM/API reconnaissance, then set true again.
+        "disabled": true,
+        "timeout": 30000
+      },
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      }
+    }
+  }
+}

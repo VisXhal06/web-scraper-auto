@@ -1,0 +1,4 @@
+{
+  "https://leads.example.test/api/companies?page=1": "page-1.json",
+  "https://leads.example.test/api/companies?page=2": "page-2.json"
+}

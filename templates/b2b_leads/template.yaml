@@ -1,0 +1,27 @@
+name: b2b_leads
+title: B2B Company Leads
+description: >-
+  Directory JSON API template for B2B company leads. Normalizes phone numbers
+  to E.164 and supports client-side keyword filtering over company fields.
+schema: schema.py
+record_model: RECORD_MODEL
+currency: INR
+date_order: DMY
+dedupe_threshold: 92.0
+delist_after_misses: 2
+min_fill_rate: 0.99
+max_row_drop_pct: 0.25
+output_base_name: b2b_leads_catalog
+
+sources:
+  directory:
+    adapter: adapters.directory_json
+    enabled: true
+    start_urls:
+      - https://leads.example.test/api/companies?page=1
+    search_url_template: https://leads.example.test/api/companies?page={page}
+    domain_allowlist:
+      - leads.example.test
+    max_pages: 3
+    filter_by_keyword: true
+    use_sitemap: false

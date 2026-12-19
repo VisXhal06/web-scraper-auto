@@ -1,0 +1,27 @@
+name: __TEMPLATE_NAME__
+title: __TEMPLATE_TITLE__
+description: >-
+  Starter template. Replace example adapter/schema with real selectors, capture
+  one real listing page as a fixture, and add tests before enabling live runs.
+schema: schema.py
+record_model: RECORD_MODEL
+currency: INR
+date_order: DMY
+dedupe_threshold: 92.0
+delist_after_misses: 2
+min_fill_rate: 0.99
+max_row_drop_pct: 0.25
+output_base_name: __TEMPLATE_NAME___catalog
+
+sources:
+  example:
+    adapter: adapters.example
+    enabled: true
+    start_urls:
+      - https://example.com/catalog?page=1
+    search_url_template: https://example.com/catalog?page={page}
+    domain_allowlist:
+      - example.com
+    max_pages: 2
+    filter_by_keyword: false
+    use_sitemap: false

@@ -1,0 +1,45 @@
+{
+  "page": 1,
+  "next_url": "https://leads.example.test/api/companies?page=2",
+  "companies": [
+    {
+      "id": "C-1001",
+      "name": "Nova SaaS Studio",
+      "domain": "novasaas.example",
+      "website": "https://novasaas.example/?utm_source=directory",
+      "phone": "+91 98765 43210",
+      "city": "Bengaluru",
+      "country": "India",
+      "category": "saas agency",
+      "employee_count": 45,
+      "description": "Product engineering studio building SaaS platforms.",
+      "profile_url": "https://leads.example.test/companies/c-1001"
+    },
+    {
+      "id": "C-1002",
+      "name": "Deccan Textile Exports",
+      "domain": "deccantextile.example",
+      "website": "https://deccantextile.example",
+      "phone": "+91 98250 12345",
+      "city": "Surat",
+      "country": "India",
+      "category": "textile supplier",
+      "employee_count": 180,
+      "description": "Export house for cotton fabrics and garments.",
+      "profile_url": "https://leads.example.test/companies/c-1002"
+    },
+    {
+      "id": "C-1003",
+      "name": "FinPeak Payments",
+      "domain": "finpeak.example",
+      "website": "https://finpeak.example",
+      "phone": "not available",
+      "city": "Mumbai",
+      "country": "India",
+      "category": "fintech startup",
+      "employee_count": 70,
+      "description": "Payments reconciliation platform for small merchants.",
+      "profile_url": "https://leads.example.test/companies/c-1003"
+    }
+  ]
+}

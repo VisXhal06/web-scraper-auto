@@ -1,0 +1,180 @@
+# Scrape Excel Pipeline
+
+Zero-cost automated web scraping -> deterministic cleaning and validation -> per-template SQLite -> DuckDB/Polars -> formula-safe Excel and multi-format delivery.
+
+- Runtime cost: **Rs 0**. The pipeline is deterministic Python with **0 LLM calls**; OpenCode/free models are build-time maintenance tools only.
+- Python 3.13 managed by `uv`. HTTP uses `curl_cffi` with Chrome impersonation, `lxml.html` for HTML, `protego` for robots.txt.
+- Storage: per-template SQLite Silver DB (WAL + STRICT), compressed Bronze snapshots, atomic Gold exports.
+
+## Quick start
+
+```powershell
+# Install runtime + dev tools (offline tests)
+uv sync
+
+# Optional extras
+uv sync --extra ods   # ODS export/convert
+uv sync --extra ui    # Streamlit selector UI
+
+# Inspect templates
+uv run scrape-tool list-templates
+
+# Run a fully offline demo (no network) for every built-in template
+uv run scrape-tool run -t ecommerce --offline-dir tests\fixtures\books --formats xlsx,csv
+uv run scrape-tool run -t jobs      --offline-dir tests\fixtures\jobs  --formats xlsx,csv,parquet
+uv run scrape-tool run -t b2b_leads --offline-dir tests\fixtures\leads --formats xlsx,csv
+```
+
+Gold outputs are written to `data/gold/<template>/`:
+
+- `data/gold/ecommerce/ecommerce_catalog.xlsx` (5 tabs) and `.csv`
+- `data/gold/jobs/jobs_catalog.xlsx`, `.csv`, `.parquet`
+- `data/gold/b2b_leads/b2b_leads_catalog.xlsx`, `.csv`
+
+Live runs use the same command without `--offline-dir`:
+
+```powershell
+uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
+```
+
+`jobs` and `b2b_leads` currently point at placeholder `*.example.test` domains, so they only produce rows in offline fixture mode until a real target is configured.
+
+### CLI reference
+
+| Command | Purpose |
+| --- | --- |
+| `scrape-tool run` | Fetch -> Bronze -> clean/validate -> Silver SQLite -> Gold export. Flags: `-t/--template`, `-k/--keywords`, `-s/--sites`, `-f/--formats`, `--max-pages`, `--offline-dir`, `--dry-run`, `--config` |
+| `scrape-tool select` | Interactive questionary picker for template, keyword groups, keywords, sites, formats, confirm |
+| `scrape-tool convert` | Convert `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` to any supported output format; `--sheet`, `-o/--output` |
+| `scrape-tool new-template <name>` | Scaffold `templates/<name>/` from `_starter_template` |
+| `scrape-tool list-templates` | List valid templates and enabled source counts |
+| `scrape-tool prune` | Prune Bronze partitions, completed queue rows, dead letters; VACUUM if due. Optional `-t`, `--bronze-days`, `--queue-days`, `--dlq-days` |
+
+Optional local UI:
+
+```powershell
+uv sync --extra ui
+uv run streamlit run app.py
+```
+
+## Architecture
+
+```text
+templates/<name>/            one folder per vertical: template.yaml, schema.py, adapters/*.py
+config/targets.yaml          global keyword groups, formats, limits, defaults
+src/scrape_excel_pipeline/
+  cli.py                     Typer CLI (run, select, convert, new-template, list-templates, prune)
+  config.py                  Settings from targets.yaml, .env, env vars
+  models.py                  ParseOutcome, CleanRecord (Pydantic v2, extra="allow"), canonical_id/row_hash
+  templates_engine.py        template loading, adapter importing, scaffolding
+  core/
+    fetcher.py               PoliteFetcher (curl_cffi, SSRF, robots, pacing, retries) + FixtureFetcher
+    frontier.py              seed URLs, allowlists, sitemap parsing, per-source page caps
+    html_doc.py              BOM/XML-safe lxml HTML parser (shared by adapters)
+    cleaner.py               ftfy/NFKC text, Decimal prices, anchored dates, E.164 phones, URLs
+    validator.py             Pydantic row gate/quarantine, RapidFuzz dedupe, Pandera contract, recall gate
+    runner.py                PipelineRunner orchestration and gate-abort semantics
+    exporter.py              XlsxWriter 5-tab workbook, CSV/TSV/JSON/JSONL/Parquet/ODS, converter
+  storage/
+    state_db.py              per-template SQLite schema, UPSERT, queue, history, retention, VACUUM
+    bronze.py                gzip JSONL Bronze append/read/prune
+tests/                       fully offline tests + saved HTML/JSON fixtures
+docs/                        five reference guides (see below)
+```
+
+Data layout:
+
+| Layer | Location | Retention |
+| --- | --- | --- |
+| Bronze | `data/bronze/<template>/dt=YYYY-MM-DD/raw.jsonl.gz` | `BRONZE_RETENTION_DAYS` (7), pruned only after a successful run |
+| Silver | `data/silver/<template>.db` | Long-lived; completed queue rows 14 days, dead letters 30 days, weekly VACUUM |
+| Gold | `data/gold/<template>/<base>.<ext>` | Latest validated snapshot; written atomically and untouched on failed/aborted runs |
+
+Raw HTML/JSON is never stored in SQLite. Each template owns one SQLite file so jobs, leads, and ecommerce never contend or share schema migrations. All tables are `STRICT`; connections set `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Clean rows are UPSERTed on `canonical_id`; per-field changes append to `change_history`; invalid rows go to `quarantine_log`; permanent failures go to `dead_letter_queue`. See [docs/01_database_architecture.md](docs/01_database_architecture.md).
+
+### Runtime flow
+
+1. **Fetch**: validate every URL and redirect hop as public HTTP/HTTPS with DNS resolution; enforce robots.txt (`protego`, 24 h cache, fail closed on errors/401/403/5xx, allow 404); per-domain randomized pacing (default 1.5 s floor); retry only transient errors (network/timeout/429/5xx/soft-block) with backoff and `Retry-After` capped at 120 s; permanent errors and SSRF/robots denials go straight to the dead-letter queue. HTTP 200 soft-block pages are detected in the first 8 KB.
+2. **Bronze**: append raw pages and metadata to gzip JSONL.
+3. **Parse**: adapters are pure functions `parse(body, url, fetched_at_utc, content_type) -> ParseOutcome(records, next_urls)`. JSON-LD/JSON is preferred over HTML selectors; HTML uses `core/html_doc.py::parse_html_document`. `selectolax` was removed because it is blocked by Application Control.
+4. **Clean & validate**: `ftfy.fix_text` -> `html.unescape` -> NFKC -> strip XML-illegal control bytes -> strip invisible Unicode (keeping ZWJ `U+200D`) -> collapse whitespace -> null sentinels to `None`. Prices use `Decimal` with Indian 2-2-3 grouping and Lakh/Crore scaling; dates use `dateparser` anchored to `fetched_at_utc` in UTC; phones normalize to E.164. The Pydantic row gate sends invalid rows to quarantine. RapidFuzz `WRatio` dedupe (threshold 92, blocking key = first 3 normalized title chars). Pandera lazy contract (`lazy=True`) plus 99% fill-rate floor.
+5. **Recall gate**: abort when clean rows are empty or drop > 25% versus the 7-day median baseline of successful runs (only when a baseline exists). An exact 25% drop passes. On `aborted_gate`, Silver and Gold are not modified; previous Gold files remain byte-identical.
+6. **Silver & Gold**: UPSERT valid rows, append history/quarantine, delist only for sources whose crawl completed (at least one page, no failures, below page cap) after `delist_after_misses` consecutive misses. Export Gold atomically.
+
+### Built-in templates
+
+| Template | Source | Fixture | Defaults | Keyword filter |
+| --- | --- | --- | --- | --- |
+| `ecommerce` | books.toscrape.com HTML catalog | `tests/fixtures/books` | GBP, DMY, max_pages 3, output `ecommerce_catalog` | off |
+| `jobs` | JSON-LD `JobPosting` HTML | `tests/fixtures/jobs` | USD, MDY, max_pages 2, output `jobs_catalog` | on |
+| `b2b_leads` | Directory JSON API | `tests/fixtures/leads` | INR, DMY, max_pages 3, output `b2b_leads_catalog` | on |
+| `_starter_template` | Example scaffold for `new-template` | - | INR, DMY | off |
+
+Add a template in six steps:
+
+1. `uv run scrape-tool new-template real_estate`
+2. Recon: look for JSON/JSON-LD/hidden API endpoints before HTML selectors; never scrape behind logins/paywalls; drop PII at the edge.
+3. Edit `template.yaml`, `schema.py`, `adapters/<site>.py`.
+4. Save one real page and a `manifest.json` (exact URL -> file) into `tests/fixtures/<name>/`; add adapter/runner tests.
+5. Run offline `uv run scrape-tool run -t real_estate --offline-dir tests\fixtures\<name>`, then a small live run.
+6. Inspect all five workbook tabs and run the full gate list.
+
+See [docs/02_templates_and_scraping.md](docs/02_templates_and_scraping.md).
+
+## Excel and export safety
+
+Gold `.xlsx` workbooks are written with XlsxWriter using `strings_to_formulas=False`, `strings_to_urls=False`, `strings_to_numbers=False`, `nan_inf_to_errors=True`, and five tabs: `Clean_Data`, `Change_Log`, `Summary_KPIs`, `Quality_Report`, `Quarantine_Log`.
+
+- Every string cell is sanitized for OWASP CWE-1236: leading `=`, `+`, `-`, `@`, tab, CR, LF, and full-width variants are prefixed with `'`; DDE/HYPERLINK/WEBSERVICE patterns are also neutralized.
+- XML 1.0 illegal bytes are stripped; cells are capped at 32,767 characters and 253 newlines.
+- IDs, SKUs, source URLs, and phone columns are written with Excel Text format `@` to avoid 15-digit truncation and leading-zero loss.
+- UTC timezone info is stripped from datetimes before export.
+- Writes go to `.tmp` then `os.replace()`; `.xls` is never written.
+
+Other formats: `.csv` (UTF-8 BOM, `Clean_Data`), `.tsv` (UTF-8 BOM), `.parquet` (zstd), `.json`, `.jsonl`, and optional `.ods` (`uv sync --extra ods`). `scrape-tool convert` reads `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` and writes any supported format. See [docs/04_export_and_conversion.md](docs/04_export_and_conversion.md).
+
+## Automation and team workflow
+
+- `.github/workflows/ci.yml`: on every pull request and on pushes to `main`/`development`, runs `uv sync --frozen --extra ods`, `ruff check`, `ruff format --check`, `mypy src tests`, and offline `pytest --record-mode=none`. Permissions: `contents: read`.
+- `.github/workflows/daily_scrape.yml`: daily 06:00 Asia/Kolkata schedule plus manual `workflow_dispatch` inputs (`template` - currently `ecommerce` only, `keyword_group`, `custom_keywords`, `formats`); runs the same gates, restores Silver state, runs the live scrape, uploads Silver state (30 days) and Gold artifacts (14 days). No LLM/paid calls in CI.
+- Silver persistence: `data/silver/<template>.db` is carried between runs as the `silver-<template>` artifact. Before the scrape, the workflow scans the last 20 successful runs on the same branch and downloads the newest one (empty DB on first run). After the scrape it uploads the DB only if `scrape-tool run` succeeded (it exits nonzero on `aborted_gate` or errors). This keeps the recall baseline, `Change_Log`, and delisting working in production.
+- Alerts: set the `ALERT_WEBHOOK_URL` repository secret; the scrape step receives it as env `ALERT_WEBHOOK_URL`.
+- `AGENTS.md`: shared rules for uv gates, pure adapters, compliance, data quality, Excel safety, and repo hygiene.
+- `opencode.jsonc`: OpenCode V2 config pinned to `opencode/deepseek-v4.1-flash-free`; denies reads of `.env`/`*.env.*` while allowing `.env.example`; Playwright MCP disabled by default, Context7 MCP enabled.
+- `.opencode/agents/reviewer.md`: read-only `@reviewer` subagent for security, compliance, data-quality, and test review before PRs into `development`.
+- `.env.example`: documents optional variables; pipeline works with an empty `.env`. Only the blank example is committed; `.env`, `data/`, databases, and generated outputs are gitignored.
+
+See [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md).
+
+## Quality gates
+
+Run after every code change (and before any PR):
+
+```powershell
+uv lock --check
+uv run ruff check .
+uv run ruff format --check .
+uv run python -m mypy src tests
+uv run python -m pytest --record-mode=none
+```
+
+`python -m` is used locally because Windows Application Control blocks the `pytest.exe`/`mypy.exe` launchers; `ci.yml` runs the same gates on Linux. All tests are strictly offline (saved fixtures and fake transports; never live network). `@reviewer` review is required before merging to `development`; after human review, merge to `main`.
+
+## Documentation
+
+- [docs/01_database_architecture.md](docs/01_database_architecture.md) - per-template SQLite schema, WAL/STRICT setup, hybrid JSON extras, row_hash change detection, retention/VACUUM, DuckDB bridge.
+- [docs/02_templates_and_scraping.md](docs/02_templates_and_scraping.md) - template pack layout, adapter contract, URL frontier, PoliteFetcher SSRF/robots/pacing/retries, keyword filtering, fixtures.
+- [docs/03_cleaning_and_validation.md](docs/03_cleaning_and_validation.md) - deterministic cleaning, Decimal prices, anchored dates, Pydantic quarantine, RapidFuzz dedupe, Pandera contract, recall gate.
+- [docs/04_export_and_conversion.md](docs/04_export_and_conversion.md) - five-tab workbook, OWASP CWE-1236 defenses, format matrix, converter, atomic writes.
+- [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md) - operating rhythm, OpenCode V2 config, `.env` rules, free GitHub Actions automation, Streamlit UI.
+
+## Challenges and key decisions
+
+- **Zero-cost, deterministic runtime**: all extraction/cleaning/validation is rule-based Python; no LLM calls, no paid APIs, works with an empty `.env`.
+- **Application Control removed `selectolax`**: replaced with `lxml.html` plus a shared `parse_html_document` helper that strips BOM/XML declarations to prevent currency-glyph mojibake. Pure-Python mypy keeps the toolchain portable.
+- **SSRF + compliance by default**: every URL and redirect hop is DNS-validated for public HTTP(S) only; robots failures are fail-closed; pacing and transient-only retries prevent hammering sites; soft blocks are detected before parsing.
+- **Never lose yesterday's data**: gate aborts happen before Silver/Gold writes; all exports are atomic; delisting only runs for completed sources (never capped or failed crawls).
+- **Real-world messy data**: Indian Lakh/Crore prices, grouped commas, mojibake, invisible characters (keeping ZWJ), null sentinels, relative dates, and E.164 phones are handled deterministically and covered by offline tests.
+- **Spreadsheet security**: formula/DDE injection sanitization, text-formatted IDs, XML control-byte stripping, cell length/newline caps, and XlsxWriter conversion flags disabled.
+- **Offline-first testing and CI**: fake transports and saved fixtures exercise the full Bronze -> Silver -> Gold path and failure modes without touching the network.
+- **OpenCode V2 config**: permissions are an ordered rule list (last match wins) and agents are Markdown with YAML frontmatter; these were verified against current OpenCode docs before writing `opencode.jsonc` and `.opencode/agents/reviewer.md`.

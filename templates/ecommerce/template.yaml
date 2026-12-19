@@ -1,0 +1,27 @@
+name: ecommerce
+title: E-commerce Product Catalog
+description: >-
+  Product catalog template with the books.toscrape.com demo adapter. Prices are
+  parsed with symbol/Indian-scale rules, availability and rating become extras.
+schema: schema.py
+record_model: RECORD_MODEL
+currency: GBP
+date_order: DMY
+dedupe_threshold: 92.0
+delist_after_misses: 2
+min_fill_rate: 0.99
+max_row_drop_pct: 0.25
+output_base_name: ecommerce_catalog
+
+sources:
+  books:
+    adapter: adapters.books_toscrape
+    enabled: true
+    start_urls:
+      - https://books.toscrape.com/catalogue/page-1.html
+    search_url_template: https://books.toscrape.com/catalogue/page-{page}.html
+    domain_allowlist:
+      - books.toscrape.com
+    max_pages: 3
+    filter_by_keyword: false
+    use_sitemap: false

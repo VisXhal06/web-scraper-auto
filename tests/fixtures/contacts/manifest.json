@@ -1,0 +1,8 @@
+{
+  "https://acmesoft.test/": "acmesoft_home.html",
+  "https://acmesoft.test/contact-us": "acmesoft_contact.html",
+  "https://acmesoft.test/about-us/": "acmesoft_about.html",
+  "https://brewcafe.test/": "brewcafe_home.html",
+  "https://nimbuslabs.test/": "nimbus_home.html",
+  "https://nimbuslabs.test/contact": "nimbus_contact.html"
+}

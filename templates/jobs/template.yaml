@@ -1,0 +1,26 @@
+name: jobs
+title: Job Listings (JSON-LD)
+description: >-
+  JSON-LD JobPosting template. Requires company, rejects inverted salary ranges,
+  and supports keyword filtering over titles/companies/descriptions.
+schema: schema.py
+record_model: RECORD_MODEL
+currency: USD
+date_order: MDY
+dedupe_threshold: 92.0
+delist_after_misses: 2
+min_fill_rate: 0.99
+max_row_drop_pct: 0.25
+output_base_name: jobs_catalog
+
+sources:
+  jsonld_jobs:
+    adapter: adapters.jsonld_jobs
+    enabled: true
+    start_urls:
+      - https://jobs.example.test/openings
+    domain_allowlist:
+      - jobs.example.test
+    max_pages: 2
+    filter_by_keyword: true
+    use_sitemap: false

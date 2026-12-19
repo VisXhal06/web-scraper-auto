@@ -1,0 +1,45 @@
+{
+  "page": 2,
+  "next_url": null,
+  "companies": [
+    {
+      "id": "C-1004",
+      "name": "Konkan Logistics Movers",
+      "domain": "konkanlogistics.example",
+      "website": "https://konkanlogistics.example",
+      "phone": "+91 98220 55667",
+      "city": "Pune",
+      "country": "India",
+      "category": "logistics company",
+      "employee_count": 120,
+      "description": "Warehousing and last-mile logistics across western India.",
+      "profile_url": "https://leads.example.test/companies/c-1004"
+    },
+    {
+      "id": "C-1005",
+      "name": "Rajasthan Handloom Traders",
+      "domain": "rajasthanhandloom.example",
+      "website": "https://rajasthanhandloom.example",
+      "phone": "+91 94140 77889",
+      "city": "Jaipur",
+      "country": "India",
+      "category": "textile supplier",
+      "employee_count": 35,
+      "description": "Handloom fabrics and block-print textiles.",
+      "profile_url": "https://leads.example.test/companies/c-1005"
+    },
+    {
+      "id": "C-1006",
+      "name": "Sahyadri Cloud Labs",
+      "domain": "sahyadricloud.example",
+      "website": "https://sahyadricloud.example",
+      "phone": "+91 97650 11223",
+      "city": "Nashik",
+      "country": "India",
+      "category": "saas agency",
+      "employee_count": 28,
+      "description": "Cloud migration and SaaS product consultancy.",
+      "profile_url": "https://leads.example.test/companies/c-1006"
+    }
+  ]
+}
