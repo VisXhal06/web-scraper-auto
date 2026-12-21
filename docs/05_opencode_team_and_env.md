@@ -193,5 +193,5 @@ Before merging any change:
    `ci.yml` re-runs steps 2-4 on every PR.
 5. `@reviewer` reports no blocking findings on Excel safety, SSRF/robots
    compliance, data quality gates, or missing tests.
-6. Docs (`README.md`, `docs/01..05`) are updated when CLI flags, schema,
+6. Docs (`README.md`, `docs/01..07`) are updated when CLI flags, schema,
    templates, formats, or workflow inputs change.

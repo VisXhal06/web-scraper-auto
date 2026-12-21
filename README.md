@@ -23,6 +23,9 @@ uv run scrape-tool list-templates
 uv run scrape-tool run -t ecommerce --offline-dir tests\fixtures\books --formats xlsx,csv
 uv run scrape-tool run -t jobs      --offline-dir tests\fixtures\jobs  --formats xlsx,csv,parquet
 uv run scrape-tool run -t b2b_leads --offline-dir tests\fixtures\leads --formats xlsx,csv
+
+# Contact enrichment demo (offline)
+uv run scrape-tool contacts --catalog tests\fixtures\contacts\companies.catalog.txt --offline-fixtures tests\fixtures\contacts --formats xlsx,csv
 ```
 
 Gold outputs are written to `data/gold/<template>/`:
@@ -30,6 +33,7 @@ Gold outputs are written to `data/gold/<template>/`:
 - `data/gold/ecommerce/ecommerce_catalog.xlsx` (5 tabs) and `.csv`
 - `data/gold/jobs/jobs_catalog.xlsx`, `.csv`, `.parquet`
 - `data/gold/b2b_leads/b2b_leads_catalog.xlsx`, `.csv`
+- `data/gold/contacts/contacts_catalog.xlsx` (5 tabs) and `.csv`
 
 Live runs use the same command without `--offline-dir`:
 
@@ -44,6 +48,7 @@ uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
 | Command | Purpose |
 | --- | --- |
 | `scrape-tool run` | Fetch -> Bronze -> clean/validate -> Silver SQLite -> Gold export. Flags: `-t/--template`, `-k/--keywords`, `-s/--sites`, `-f/--formats`, `--max-pages`, `--offline-dir`, `--dry-run`, `--config` |
+| `scrape-tool contacts` | Enrich a company CSV with own-site organisational emails/phones. Flags: `--catalog`, `--limit`, `-f/--formats`, `--offline-fixtures`, `--dry-run`, `--config` |
 | `scrape-tool select` | Interactive questionary picker for template, keyword groups, keywords, sites, formats, confirm |
 | `scrape-tool convert` | Convert `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` to any supported output format; `--sheet`, `-o/--output` |
 | `scrape-tool new-template <name>` | Scaffold `templates/<name>/` from `_starter_template` |
@@ -75,11 +80,19 @@ src/scrape_excel_pipeline/
     validator.py             Pydantic row gate/quarantine, RapidFuzz dedupe, Pandera contract, recall gate
     runner.py                PipelineRunner orchestration and gate-abort semantics
     exporter.py              XlsxWriter 5-tab workbook, CSV/TSV/JSON/JSONL/Parquet/ODS, converter
+  contacts/                  company CSV -> own-site contacts, PII edge policy, SQLite, Gold
+    catalog.py               CSV ingestion, URL normalization, domain dedupe
+    extract.py               deterministic email/phone extraction with provenance
+    classifier.py            transparent weighted IT-relevance classifier
+    policy.py                role-mailbox PII policy and encoded-email redaction
+    runner.py                ContactsRunner orchestration, crawl bounds, recall gate
+    storage.py               contacts SQLite schema, UPSERT, history, misses, delisting
+    export.py                5-tab Gold workbook and tabular bundle
   storage/
     state_db.py              per-template SQLite schema, UPSERT, queue, history, retention, VACUUM
     bronze.py                gzip JSONL Bronze append/read/prune
 tests/                       fully offline tests + saved HTML/JSON fixtures
-docs/                        five reference guides (see below)
+docs/                        seven reference guides (see below)
 ```
 
 Data layout:
@@ -120,6 +133,35 @@ Add a template in six steps:
 6. Inspect all five workbook tabs and run the full gate list.
 
 See [docs/02_templates_and_scraping.md](docs/02_templates_and_scraping.md).
+
+### Company contact enrichment
+
+`scrape-tool contacts` reads a CSV with `company_name`, `company_website`, and
+`website_title`, normalizes and deduplicates websites by domain, and crawls each
+company's own public site for organisational contact points:
+
+- Role/department emails only, on the company's own registrable root. Personal
+  and foreign-domain addresses are dropped before Bronze, Silver, logs, or
+  export; only unique counts are kept.
+- Validated E.164 phone and WhatsApp numbers, with negative-context gates for
+  invoice, GST, order, and similar numbers.
+- A transparent `IT_RELEVANT` / `NON_IT` / `UNCERTAIN` label with matched
+  evidence, using boundary-aware weighted cues rather than substring matching.
+
+The crawler uses the same `PoliteFetcher` as the templates: SSRF validation on
+every hop, fail-closed robots.txt, per-domain pacing, transient-only retries,
+and soft-block detection. It fetches the homepage plus at most 3 same-site
+contact/about pages, skips team and profile pages, and rejects redirects onto
+social or directory hosts.
+
+Outputs go to `data/silver/contacts.db` and
+`data/gold/contacts/contacts_catalog.{xlsx,csv,...}`. The workbook has the same
+five formula-safe tabs. A recall gate prevents a run from overwriting previous
+Gold files when clean contacts are empty or drop more than 25% below the 7-day
+median.
+
+See [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) for the full PII
+policy, CSV rules, and CLI reference.
 
 ## Excel and export safety
 
@@ -167,6 +209,8 @@ uv run python -m pytest --record-mode=none
 - [docs/03_cleaning_and_validation.md](docs/03_cleaning_and_validation.md) - deterministic cleaning, Decimal prices, anchored dates, Pydantic quarantine, RapidFuzz dedupe, Pandera contract, recall gate.
 - [docs/04_export_and_conversion.md](docs/04_export_and_conversion.md) - five-tab workbook, OWASP CWE-1236 defenses, format matrix, converter, atomic writes.
 - [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md) - operating rhythm, OpenCode V2 config, `.env` rules, free GitHub Actions automation, Streamlit UI.
+- [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) - company CSV enrichment, crawl bounds, role-mailbox PII policy, encoded-email redaction, CLI.
+- [docs/07_script_audit_and_scores.md](docs/07_script_audit_and_scores.md) - audit of the two downloaded scripts, benchmark evidence, scoring rubric, and replacement mapping.
 
 ## Challenges and key decisions
 
