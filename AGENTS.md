@@ -47,4 +47,4 @@ uv run python -m pytest --record-mode=none
 
 - Never commit `.env`, `data/`, `*.db`, `*.xlsx`, `*.csv`, or generated artifacts. Only `.env.example` with blank values is committed.
 - `opencode.jsonc` denies reads of `.env` / `*.env.*`; `AGENTS.md` and `opencode.jsonc` are shared with the team. Keep secrets out of prompts and logs; GitHub Actions uses Repository Secrets only.
-- Update docs (`README.md`, `docs/01..07`) when behavior, CLI flags, schema, or workflows change. Commit plan: small PRs into `development`, reviewed by `@reviewer` plus a human, then merge to `main`.
+- Update docs (`README.md`, `docs/01..09`) when behavior, CLI flags, schema, or workflows change. Commit plan: small PRs into `development`, reviewed by `@reviewer` plus a human, then merge to `main`.

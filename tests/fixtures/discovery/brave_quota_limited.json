@@ -1,0 +1,1 @@
+{"type": "ErrorResponse", "error": {"id": "00000000-0000-0000-0000-000000000002", "status": 429, "code": "QUOTA_LIMITED", "detail": "Request quota limit exceeded for plan.", "meta": {"plan": "Free", "quota_limit": 2000, "quota_current": 2000}}, "time": 1766275200}

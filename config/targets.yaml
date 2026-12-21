@@ -29,8 +29,11 @@ export:
   base_name: "central_catalog"
 
 # Contacts pipeline (`scrape-tool contacts`) storage backend: sqlite (default) or duckdb.
+# `scrape-tool find` discovery uses a search API (only "brave" is supported now); the key
+# itself lives in .env as SEARCH_API_KEY, never in this file.
 contacts:
   backend: "sqlite"
+  search_provider: "brave"
 
 # Runtime limits (zero-cost defaults; CLI flags / template settings can override).
 limits:

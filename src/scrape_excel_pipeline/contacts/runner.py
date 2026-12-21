@@ -80,6 +80,8 @@ DEFAULT_BASE_NAME = "contacts_catalog"
 DEFAULT_MAX_EXTRA_PAGES = 3
 MAX_DROP_PCT = 0.25
 DELIST_AFTER_MISSES = 2
+# Silver store file stem: lowercase letters, digits, ``_`` and ``-`` (no path parts).
+_STORE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 
 # Lower rank = fetched first.
 _LINK_KEYWORDS: tuple[tuple[int, re.Pattern[str]], ...] = (
@@ -186,6 +188,21 @@ class ContactsRunOptions:
     max_extra_pages: int = DEFAULT_MAX_EXTRA_PAGES
     base_name: str = DEFAULT_BASE_NAME
     backend: str | None = None
+    # False keeps companies absent from this catalog active (used by niche discovery
+    # runs so one niche never delists companies discovered by another).
+    full_run: bool = True
+    # Runs-table label for the recall-gate baseline (default ``contacts``). Niche runs
+    # use ``contacts:<slug>`` so one niche is never gated against another's volume.
+    run_label: str | None = None
+    # Gold output directory (default ``<gold_dir>/contacts``).
+    output_dir: Path | None = None
+    # True exports only contacts of this catalog's companies, not every active row
+    # in the Silver store.
+    scope_export_to_catalog: bool = False
+    # Silver store file stem (default ``contacts`` -> ``contacts.db``/``contacts.duckdb``).
+    # Niche discovery uses ``contacts_<slug>`` so niches never share or touch the base
+    # store (no cross-delisting, no niche rows in base Gold).
+    store_name: str | None = None
 
 
 @dataclass
@@ -460,21 +477,31 @@ class ContactsRunner:
             )
         return backend
 
-    def _open_store(self, backend: str) -> ContactRepository:
+    @staticmethod
+    def _store_name(options: ContactsRunOptions) -> str:
+        name = options.store_name or TEMPLATE_NAME
+        if not _STORE_NAME_RE.match(name):
+            raise ValueError(f"Invalid contacts store name {name!r}")
+        return name
+
+    def _open_store(self, backend: str, name: str = TEMPLATE_NAME) -> ContactRepository:
         if backend == "duckdb":
-            return DuckDBContactStore(self.settings.duckdb_dir / f"{TEMPLATE_NAME}.duckdb")
-        return ContactStore(self.settings.sqlite_dir / f"{TEMPLATE_NAME}.db")
+            return DuckDBContactStore(self.settings.duckdb_dir / f"{name}.duckdb")
+        return ContactStore(self.settings.sqlite_dir / f"{name}.db")
 
     def run(self, options: ContactsRunOptions) -> ContactsRunSummary:
         """Execute one contacts run. Gate failures return ``aborted_gate`` with no Silver/Gold."""
         started = self._now()
         backend = self._resolve_backend(options)
         formats = self._resolve_formats(options)
+        store_name = self._store_name(options)
         catalog = load_catalog(options.catalog_path, limit=options.limit)
 
         owns_store = self._injected_store is None
         store: ContactRepository = (
-            self._injected_store if self._injected_store is not None else self._open_store(backend)
+            self._injected_store
+            if self._injected_store is not None
+            else self._open_store(backend, store_name)
         )
         fetcher, owns_fetcher = self._make_fetcher(options)
         run_id = options.run_id or (
@@ -488,13 +515,14 @@ class ContactsRunner:
         try:
             if store.fetch_run(run_id) is not None:
                 raise ValueError(f"run_id {run_id!r} already exists")
+            run_label = options.run_label or TEMPLATE_NAME
             baseline = store.get_run_baseline(
-                TEMPLATE_NAME, days=7, exclude_run_id=run_id, now_utc=started
+                run_label, days=7, exclude_run_id=run_id, now_utc=started
             )
             summary.baseline_median = baseline
             store.create_run(
                 run_id,
-                TEMPLATE_NAME,
+                run_label,
                 started,
                 config={
                     "catalog": str(options.catalog_path),
@@ -503,6 +531,8 @@ class ContactsRunner:
                     "offline": options.offline_dir is not None,
                     "max_extra_pages": options.max_extra_pages,
                     "backend": backend,
+                    "store": store_name,
+                    "full_run": options.full_run,
                 },
             )
             run_created = True
@@ -594,7 +624,7 @@ class ContactsRunner:
                 observed_contact_ids={str(row["canonical_id"]) for row in contact_rows},
                 completed_domains={c.target.domain for c in crawls if c.completed},
                 all_domains={t.domain for t in catalog.targets},
-                full_run=options.limit is None,
+                full_run=options.full_run and options.limit is None,
                 delist_after_misses=DELIST_AFTER_MISSES,
                 now_utc=observed,
             )
@@ -629,9 +659,12 @@ class ContactsRunner:
                 run_id,
                 run_counts,
                 "passed",
-                self.settings.gold_dir / TEMPLATE_NAME,
+                options.output_dir or (self.settings.gold_dir / TEMPLATE_NAME),
                 options.base_name,
                 formats,
+                domains=(
+                    {t.domain for t in catalog.targets} if options.scope_export_to_catalog else None
+                ),
             )
             summary.status = "success"
             _finish("success")

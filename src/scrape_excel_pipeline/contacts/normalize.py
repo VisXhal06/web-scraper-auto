@@ -175,6 +175,13 @@ _DIRECTORY_OR_SOCIAL_DOMAINS = frozenset(
         "amazon.com",
         "amazon.in",
         "flipkart.com",
+        "glassdoor.co.in",
+        "ambitionbox.com",
+        "wikipedia.org",
+        "quora.com",
+        "tracxn.com",
+        "zaubacorp.com",
+        "tofler.in",
     }
 )
 

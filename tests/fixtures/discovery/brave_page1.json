@@ -1,0 +1,11 @@
+{
+  "type": "search",
+  "query": {"original": "IT companies Ahmedabad", "more_results_available": false},
+  "web": {
+    "type": "search",
+    "results": [
+      {"title": "Contact Us | Acme Soft", "url": "https://acmesoft.test/contact-us", "description": "Reach Acme Soft.", "profile": {"name": "Acme Soft"}},
+      {"title": "Brew Cafe | Facebook", "url": "https://www.facebook.com/brewcafe", "description": "Brew Cafe on Facebook.", "profile": {"name": "Facebook"}}
+    ]
+  }
+}

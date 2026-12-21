@@ -30,6 +30,8 @@ Rs 0). Useful contacts keys:
 | `GOLD_DIR` | `data/gold` |
 | `BRONZE_DIR` | `data/bronze` |
 | `ALERT_WEBHOOK_URL` | blank (optional failure alerts) |
+| `SEARCH_PROVIDER` | `brave` (only provider supported by `find`) |
+| `SEARCH_API_KEY` | your Brave Search API key (only in `.env`; needed by `find`) |
 
 ## 2. Path map on this PC
 
@@ -203,6 +205,28 @@ one master CSV per DB, or give each niche its own `SQLITE_DIR`/`GOLD_DIR` (and
 To grow one niche, append new companies (same 3 columns) to its CSV and re-run
 the same command. Duplicate domains are skipped automatically.
 
+### 10a. Find a niche from the internet (`find`)
+
+One command: Brave web search -> company catalog -> contacts crawl -> clean
+CSV/XLSX. Needs `SEARCH_API_KEY` in `.env`. Each search page is one billed
+request ($5 per 1,000, $5 free credit monthly); `--pages` (default 3, max 10) is
+the total budget per run.
+
+```powershell
+# Review what search finds first (no crawl, no Silver/Gold)
+uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmedabad --dry-run
+# Full run
+uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmedabad --limit 30 --formats xlsx,csv
+```
+
+- Catalog: `D:\webscrapingtool\data\discovery\it-companies-ahmedabad\<UTC ts>-catalog.csv`
+- Gold: `D:\webscrapingtool\data\gold\contacts\it-companies-ahmedabad\it-companies-ahmedabad.{xlsx,csv}`
+- Silver: the niche's own `D:\webscrapingtool\data\silver\contacts_it-companies-ahmedabad.db`
+  (`data\duckdb\contacts_<slug>.duckdb` with `--backend duckdb`). The base
+  `contacts.db` is never touched, and each niche is gated only against earlier runs
+  with the same queries, location, country, `--limit` and `--pages`.
+- Exit 1 with "Brave rate limited (or quota exhausted); try later": wait and re-run.
+
 ## 11. Template scraper runs (non-contacts)
 
 ```powershell
@@ -255,4 +279,6 @@ uv run python -m scrape_excel_pipeline.cli prune -t ecommerce
 | First live batch | `uv run python -m scrape_excel_pipeline.cli contacts --catalog D:\webscrapingtool\data\niche_it.csv --limit 25 --formats xlsx,csv,parquet` |
 | Full refresh (SQLite) | `uv run python -m scrape_excel_pipeline.cli contacts --catalog D:\webscrapingtool\data\niche_it.csv --formats xlsx,csv,parquet` |
 | Full refresh (DuckDB) | `uv run python -m scrape_excel_pipeline.cli contacts --catalog D:\webscrapingtool\data\niche_it.csv --formats xlsx,csv,parquet --backend duckdb` |
+| Find a niche (dry run) | `uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmedabad --dry-run` |
+| Find a niche (full) | `uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmedabad --formats xlsx,csv` |
 | Run tests | `uv run python -m pytest --record-mode=none` |

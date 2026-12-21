@@ -49,6 +49,7 @@ uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
 | --- | --- |
 | `scrape-tool run` | Fetch -> Bronze -> clean/validate -> Silver SQLite -> Gold export. Flags: `-t/--template`, `-k/--keywords`, `-s/--sites`, `-f/--formats`, `--max-pages`, `--offline-dir`, `--dry-run`, `--config` |
 | `scrape-tool contacts` | Enrich a company CSV with own-site organisational emails/phones. Flags: `--catalog`, `--limit`, `-f/--formats`, `--offline-fixtures`, `--dry-run`, `--backend sqlite\|duckdb`, `--config` |
+| `scrape-tool find NICHE` | Search the web for a niche (Brave Search API, key in `.env` as `SEARCH_API_KEY`), build a company catalog, then run the contacts pipeline into `data/gold/contacts/<slug>/`. Flags: `--location`, `--query` (repeatable), `--limit 30`, `--pages 3` (billed requests, max 10), `--country IN`, `-f/--formats`, `--backend`, `--offline-search-fixtures`, `--offline-fixtures`, `--dry-run`, `--config` |
 | `scrape-tool select` | Interactive questionary picker for template, keyword groups, keywords, sites, formats, confirm |
 | `scrape-tool convert` | Convert `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` to any supported output format; `--sheet`, `-o/--output` |
 | `scrape-tool new-template <name>` | Scaffold `templates/<name>/` from `_starter_template` |
@@ -177,6 +178,20 @@ backend selection and DuckDB limitations.
 See [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) for the full PII
 policy, CSV rules, and CLI reference.
 
+### Niche discovery
+
+`scrape-tool find "IT companies" --location Ahmedabad` searches the web with the
+Brave Search API, keeps company websites (directories, social, job boards,
+listings and media are dropped; duplicates collapse by root domain), writes the
+catalog to `data/discovery/<slug>/`, and runs the contacts pipeline on it. Gold
+files land in `data/gold/contacts/<slug>/` and only hold that niche's companies.
+Each niche has its own Silver store (`data/silver/contacts_<slug>.db`), so niche
+and base `contacts` runs never delist or export each other's companies. Put the key in `.env` as
+`SEARCH_API_KEY` (never in YAML or prompts). Brave bills $5 per 1,000 requests
+with $5 free credit monthly; a default run uses at most 3 requests (`--pages`).
+Use `--dry-run` to review the catalog before crawling. See
+[docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md#niche-discovery-scrape-tool-find).
+
 ## Excel and export safety
 
 Gold `.xlsx` workbooks are written with XlsxWriter using `strings_to_formulas=False`, `strings_to_urls=False`, `strings_to_numbers=False`, `nan_inf_to_errors=True`, and five tabs: `Clean_Data`, `Change_Log`, `Summary_KPIs`, `Quality_Report`, `Quarantine_Log`.
@@ -223,9 +238,10 @@ uv run python -m pytest --record-mode=none
 - [docs/03_cleaning_and_validation.md](docs/03_cleaning_and_validation.md) - deterministic cleaning, Decimal prices, anchored dates, Pydantic quarantine, RapidFuzz dedupe, Pandera contract, recall gate.
 - [docs/04_export_and_conversion.md](docs/04_export_and_conversion.md) - five-tab workbook, OWASP CWE-1236 defenses, format matrix, converter, atomic writes.
 - [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md) - operating rhythm, OpenCode V2 config, `.env` rules, free GitHub Actions automation, Streamlit UI.
-- [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) - company CSV enrichment, crawl bounds, role-mailbox PII policy, encoded-email redaction, CLI.
+- [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) - company CSV enrichment, crawl bounds, role-mailbox PII policy, encoded-email redaction, `find` niche discovery (Brave Search), CLI.
 - [docs/07_script_audit_and_scores.md](docs/07_script_audit_and_scores.md) - audit of the two downloaded scripts, benchmark evidence, scoring rubric, and replacement mapping.
 - [docs/08_runbook_commands.md](docs/08_runbook_commands.md) - copy-paste PowerShell runbook for this PC: niche catalog, dry run, live contacts runs, clean-data formats, re-run semantics, new niches, maintenance.
+- [docs/09_scoring.md](docs/09_scoring.md) - `scrape-tool score`: grade a Gold export against a reference CSV, read the misses workbook, and run the extraction redesign loop.
 
 ## Challenges and key decisions
 

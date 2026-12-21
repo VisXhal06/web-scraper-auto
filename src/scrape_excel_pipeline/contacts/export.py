@@ -269,10 +269,18 @@ def export_contacts_bundle(
     output_dir: Path,
     base_name: str,
     formats: Sequence[str],
+    *,
+    domains: set[str] | None = None,
 ) -> list[Path]:
-    """Export active contacts to the 5-tab workbook and requested tabular formats."""
+    """Export active contacts to the 5-tab workbook and requested tabular formats.
+
+    ``domains`` limits Clean_Data to those company domains (niche runs sharing one
+    Silver store); ``None`` exports every active contact.
+    """
     requested = _validate_formats(formats)
     contacts = store.fetch_contacts(active_only=True)
+    if domains is not None:
+        contacts = [row for row in contacts if str(row.get("company_domain")) in domains]
     clean_df = build_clean_contacts_frame(contacts)
     change_df = build_change_log_frame(store.fetch_change_history(run_id))
     quarantine_df = build_quarantine_frame(store.fetch_quarantine(run_id))

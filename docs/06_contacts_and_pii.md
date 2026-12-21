@@ -216,3 +216,170 @@ uv run scrape-tool contacts --catalog tests/fixtures/contacts/companies.catalog.
 
 The exit code is 0 on `success` or `dry_run`. It is 1 on a gate abort, invalid input, or
 any other error.
+
+## Niche discovery: `scrape-tool find`
+
+`scrape-tool find "<niche>"` goes from the internet to a clean CSV/XLSX in one
+command. It searches the web for company websites, writes them to a catalog CSV,
+and runs the contacts pipeline above on that catalog. The same crawl, PII policy,
+validation, Silver and Gold rules apply.
+
+Flow (`src/scrape_excel_pipeline/discovery/`):
+
+1. `find.build_queries` builds the queries. The default is `"<niche> <location>"`.
+   Repeated `--query` values replace it. Each query must be 1-600 characters and
+   at most 75 words.
+2. `search.BraveSearchClient` calls the Brave Web Search API
+   (`GET https://api.search.brave.com/res/v1/web/search`). The request sends:
+   - `q`, `count=20`, `offset` (page index 0-9), `country` (`--country`, default
+     `IN`), `search_lang=en`, `safesearch=moderate`, `result_filter=web`
+   - the headers `X-Subscription-Token`, `Accept: application/json` and
+     `Accept-Encoding: gzip`
+3. Paging stops when the first of these happens:
+   - the request budget (`--pages`) is used up
+   - `query.more_results_available` is false
+   - a page adds no new domains
+4. When several queries are given, pages are fetched round-robin, so each query gets
+   its first page before any query gets a second one.
+5. A **minimized** record per search page is archived to Bronze at
+   `data/bronze/discovery/dt=YYYY-MM-DD/raw.jsonl.gz`. The raw Brave payload is
+   never archived, because descriptions, `extra_snippets` and `profile` blocks can
+   carry people's names and phone numbers.
+   - Per page: `run_id`, `provider`, `niche`, `query`, `offset`, `status_code`,
+     `fetched_at_utc` (request time), `more_results_available`, `result_count`.
+   - Per result, a kept company site: `{rank, url, title, kept: true,
+     drop_reason: null}`, with emails redacted.
+   - Per result, a dropped site (social, directory, listing/media, invalid):
+     `{rank, host, kept: false, drop_reason}`. Only the host is kept, never the
+     full URL or title, so `linkedin.com/in/<person>` leaves no person path.
+   - Request headers are not archived, so the key never reaches Bronze.
+6. `candidates.build_candidates` turns the results into catalog rows:
+   - Result URLs must be `http`/`https` with a valid DNS hostname (letters, digits,
+     hyphens, dots; IDNA allowed) and no userinfo. Anything else (`javascript:`,
+     `=1+2.acme.com`, `=HYPERLINK(...)`) is skipped when the Brave payload is
+     parsed, so it never reaches Bronze, the catalog or the drop counts.
+   - Each result URL is reduced to its registrable root domain.
+   - Social, directory, marketplace, job-board, listing and media hosts are dropped.
+   - Rows are deduplicated by root, and the best rank wins.
+   - The list is capped at `--limit`.
+   - The company name comes from Brave's `profile.name`. If that is missing, the
+     title segment that matches the domain is used, with ` | `, ` - `, ` :: ` and
+     dashes treated as separators. The last fallback is the domain label.
+   - The homepage is `scheme://host/`. Any subdomain other than `www`, such as
+     `blog.` or `careers.`, starts at the root domain instead.
+7. The catalog is written to `data/discovery/<niche-slug>/<UTC ts>-catalog.csv`:
+   - columns `company_name`, `company_website`, `website_title`, `niche`, `query`,
+     `rank`, `source_url`
+   - UTF-8 with a BOM
+   - emails redacted, then every cell goes through the shared CWE-1236 sanitizer
+     (`core/exporter.py::sanitize_excel_string`): formula leads and DDE/HYPERLINK
+     patterns get a `'` prefix. Nothing is stripped.
+8. The contacts pipeline runs on the catalog with these settings:
+   - **Its own Silver store** (`ContactsRunOptions.store_name = contacts_<slug>`):
+     `data/silver/contacts_<slug>.db`, or `data/duckdb/contacts_<slug>.duckdb`
+     with `--backend duckdb`. The base `contacts.db` used by `scrape-tool contacts`
+     is never opened by `find`, so a full base run cannot delist niche companies and
+     base Gold never contains niche contacts. Two niches never share a store.
+   - **`full_run=False`.** Companies missing from a later, smaller search of the
+     same niche are not delisted.
+   - **A recall-gate baseline per discovery parameters**
+     (`runs.template_name = contacts:<slug>:<hash>`). `<hash>` is the first 10 hex
+     chars of SHA-256 over the sorted queries, location, country, `--limit` and
+     `--pages`. Only runs with identical parameters are compared, so
+     `--limit 100` followed by `--limit 5` is never gated, while a repeat of the
+     same command still aborts on a > 25% drop.
+   - **Gold scoped to this catalog's companies.** Gold is written to
+     `data/gold/contacts/<slug>/<slug>.{xlsx,csv,...}`.
+9. `scrape-tool prune` and `scrape-tool db` only handle `<template>.db`; niche
+   stores are not pruned or inspected by them yet, and CI does not persist them.
+
+Deny list:
+
+- **Shared** (`contacts/normalize.py`, also used by `scrape-tool contacts`):
+  - Social: Facebook, Instagram, LinkedIn, YouTube, X/Twitter, Reddit and similar.
+  - Maps: Google Maps / Google hosts.
+  - Directories and listing sites: JustDial, IndiaMART, TradeIndia, Sulekha,
+    Clutch, GoodFirms, Yelp, Crunchbase.
+  - Job boards and company-review sites: Glassdoor (`.com`, `.co.in`), Indeed,
+    Naukri, AmbitionBox.
+  - Wikipedia, Quora, Medium.
+  - Company-data sites: Tracxn, ZaubaCorp, Tofler.
+  - Site builders: Wix, Blogspot, WordPress.com and similar.
+  - Marketplaces.
+- **Discovery only** (`discovery/candidates.py`):
+  - Ranking and listicle portals: The Manifest, TechBehemoths, TopDevelopers.
+  - B2B data brokers: ZoomInfo, D&B, Owler, Apollo.
+  - Job boards: foundit, Shine, Instahyre, Internshala.
+  - Search engines.
+  - News media: Indiatimes, NDTV, Mint, Moneycontrol, YourStory.
+  - Document and portfolio hosts.
+
+Drop reasons appear in the summary: `invalid_url`, `directory_or_social`,
+`listing_or_media`, `duplicate_domain` and `over_limit`.
+
+### Key, cost and errors
+
+- **Where the key lives.** Put the key in `.env` as `SEARCH_API_KEY`, or in a GitHub
+  Repository Secret for CI. Never put it in `config/targets.yaml`, prompts or logs.
+- **How the key is protected.** The client never logs or echoes the key. The key is
+  not in `repr(Settings)` or `repr(client)`, not in exception messages, and not in
+  Bronze.
+- **Provider.** `SEARCH_PROVIDER` (or `contacts.search_provider`) must be `brave`.
+  Other providers fail with "not supported yet".
+- **Cost.** Brave bills $5 per 1,000 requests and includes $5 of free credit each
+  month. Every page is one request, and so is every rate-limit retry.
+  - `--pages` is the total request budget for the run: default 3, hard maximum 10.
+  - The default run costs at most 3 requests.
+- **Errors.**
+  - `429 RATE_LIMITED`: retried up to 3 attempts. `Retry-After` is honoured when
+    present, capped at 120 s. Requests are paced at least 1 s apart. The budget is
+    checked **before** sleeping: when no request is left for a retry, search stops
+    at once without waiting.
+  - `429 QUOTA_LIMITED` fails at once. Any 429 that ends the search sets the
+    `rate_limited` status when no candidates were found: the CLI prints
+    "Brave rate limited (or quota exhausted); try later" and exits 1. With partial
+    results the crawl continues and the CLI warns that search stopped early.
+  - `422 SUBSCRIPTION_TOKEN_INVALID` and `404 SUBSCRIPTION_NOT_FOUND`: fail at once
+    with an actionable message.
+  - Missing key: without a key and without `--offline-search-fixtures`, the command
+    stops with "Set SEARCH_API_KEY in .env (Brave Search API key)".
+
+### `find` CLI
+
+```powershell
+uv run scrape-tool find "IT companies" --location Ahmedabad
+uv run scrape-tool find "IT companies" --location Ahmedabad --dry-run
+uv run scrape-tool find "dental clinics" --query "dental clinic Pune" --query "dentist Pune" --pages 4 --limit 40
+uv run scrape-tool find "IT companies" --location Ahmedabad `
+    --offline-search-fixtures tests/fixtures/discovery --offline-fixtures tests/fixtures/contacts
+```
+
+| flag | meaning |
+|------|---------|
+| `NICHE` | Niche text, e.g. `"IT companies"` (required) |
+| `--location TEXT` | Appended to the niche query |
+| `--query TEXT` | Explicit query; repeatable; replaces niche + location |
+| `--limit N` | Max company websites to crawl (default 30, max 500) |
+| `--pages N` | Total search requests this run (default 3, max 10) |
+| `--country CC` | 2-letter search country (default `IN`) |
+| `-f/--formats a,b` | Gold formats (default from config) |
+| `--backend sqlite\|duckdb` | Contacts storage backend |
+| `--offline-search-fixtures DIR` | Read saved Brave JSON instead of calling the API |
+| `--offline-fixtures DIR` | Serve company pages from `DIR/manifest.json` |
+| `--dry-run` | Search and write the catalog only; no crawl, Silver or Gold |
+| `--config PATH` | Alternate `targets.yaml` |
+
+The exit code is 0 on `success` or `dry_run`. It is 1 in these cases:
+
+- the search returns no usable websites (`no_candidates`)
+- Brave rate limited or quota exhausted before any candidate was found
+  (`rate_limited`)
+- the gate aborts
+- a search API error occurs
+- any other error occurs
+
+The offline search fixture directory holds saved Brave responses:
+
+- `manifest.json` can map `"<query>|<offset>"` to a file name.
+- Without a manifest entry, `page-<offset>.json` is used.
+- A missing page counts as the end of the results.

@@ -228,6 +228,104 @@ def contacts_cmd(
         raise typer.Exit(code=1)
 
 
+@app.command("find")
+def find_cmd(
+    niche: str = typer.Argument(..., help='Niche to search, e.g. "IT companies".'),
+    location: str | None = typer.Option(
+        None, "--location", help="Appended to the search query, e.g. Ahmedabad."
+    ),
+    query: list[str] = typer.Option(
+        [], "--query", help="Explicit search query (repeatable); replaces niche + location."
+    ),
+    limit: int = typer.Option(30, "--limit", min=1, max=500, help="Max company websites to crawl."),
+    pages: int = typer.Option(
+        3, "--pages", min=1, max=10, help="Total search API requests for this run (billed)."
+    ),
+    country: str = typer.Option("IN", "--country", help="2-letter search country code."),
+    formats: str | None = typer.Option(
+        None,
+        "-f",
+        "--formats",
+        help="Comma-separated formats: xlsx,csv,tsv,parquet,json,jsonl,ods.",
+    ),
+    backend: str | None = typer.Option(
+        None, "--backend", help="Storage backend: sqlite (default) or duckdb."
+    ),
+    offline_search_fixtures: Path | None = typer.Option(
+        None,
+        "--offline-search-fixtures",
+        help="Serve saved search JSON from this directory instead of the search API.",
+    ),
+    offline_fixtures: Path | None = typer.Option(
+        None,
+        "--offline-fixtures",
+        help="Serve company pages from DIR/manifest.json instead of live HTTP.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Search and write the catalog only; no crawl."
+    ),
+    config: Path | None = typer.Option(None, "--config", help="Path to targets.yaml."),
+) -> None:
+    """Find company websites for a niche via search, then extract their published contacts."""
+    from scrape_excel_pipeline.discovery.find import FindOptions, NicheFinder
+    from scrape_excel_pipeline.discovery.search import RATE_LIMITED_MESSAGE
+
+    try:
+        settings = _load_settings(config)
+        _configure_logging(settings.log_level)
+        summary = NicheFinder(settings).run(
+            FindOptions(
+                niche=niche,
+                location=location,
+                queries=list(query),
+                limit=limit,
+                pages=pages,
+                country=country,
+                formats=_split_csv(formats) or None,
+                backend=backend,
+                offline_search_dir=(
+                    offline_search_fixtures.resolve() if offline_search_fixtures else None
+                ),
+                offline_fixtures_dir=offline_fixtures.resolve() if offline_fixtures else None,
+                dry_run=dry_run,
+            )
+        )
+    except Exception as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Find [{summary.slug}] -> {summary.status}")
+    typer.echo(
+        f"  queries={len(summary.queries)} requests_used={summary.requests_used} "
+        f"results={summary.results_seen} candidates={summary.candidates_kept}"
+        + (" budget_exhausted=yes" if summary.budget_exhausted else "")
+        + (" rate_limited=yes" if summary.rate_limited else "")
+    )
+    if summary.dropped:
+        dropped = " ".join(f"{reason}={count}" for reason, count in summary.dropped.items())
+        typer.echo(f"  dropped: {dropped}")
+    typer.echo(f"  catalog: {summary.catalog_path}")
+    contacts = summary.contacts
+    if contacts is not None:
+        typer.echo(
+            f"  run={contacts.run_id} companies={contacts.companies_total} "
+            f"crawled={contacts.companies_fetched} failed={contacts.companies_failed} "
+            f"contacts={contacts.contacts_clean} "
+            f"personal_emails_dropped={contacts.personal_emails_dropped}"
+        )
+        if contacts.gate_reason:
+            typer.echo(f"  gate: {contacts.gate_reason}")
+    if summary.status == "rate_limited":
+        typer.echo(f"  {RATE_LIMITED_MESSAGE}", err=True)
+    elif summary.rate_limited:
+        typer.echo(f"  search stopped early: {RATE_LIMITED_MESSAGE}", err=True)
+    if summary.status == "no_candidates":
+        typer.echo("  no usable company websites in the search results", err=True)
+    for path in summary.outputs:
+        typer.echo(f"  output: {path}")
+    if summary.status not in {"success", "dry_run"}:
+        raise typer.Exit(code=1)
+
+
 @app.command("select")
 def select_cmd(
     offline_dir: Path | None = typer.Option(None, "--offline-dir", help="Fixture directory."),
@@ -583,6 +681,58 @@ def db_migrate_cmd(template: str = _TEMPLATE_OPT) -> None:
         typer.echo(f"  applied {step}")
     if result.backup_path is not None:
         typer.echo(f"  pre-migration backup: {result.backup_path}")
+
+
+@app.command("score")
+def score_cmd(
+    reference: Path = typer.Option(
+        ..., "--reference", help="Reference CSV/XLSX of known-good companies (keep under data/)."
+    ),
+    output: Path = typer.Option(
+        ..., "--output", help="Our contacts Gold CSV/XLSX (or any wide company table)."
+    ),
+    mapping: list[str] = typer.Option(
+        [], "--map", help="Reference column override ref_col=field (repeatable)."
+    ),
+    region: str = typer.Option("IN", "--region", help="Default phone region (ISO code)."),
+    weights: list[str] = typer.Option(
+        [], "--weights", help="Weight override key=value (repeatable or comma-separated)."
+    ),
+    min_score: float | None = typer.Option(
+        None, "--min-score", min=0, max=100, help="Exit 1 when the score is below this."
+    ),
+    report_dir: Path | None = typer.Option(
+        None, "--report-dir", help="Report root (default: <DATA_DIR>/scores)."
+    ),
+) -> None:
+    """Score our output against a reference file; write JSON/Markdown/Misses reports."""
+    from scrape_excel_pipeline.scoring.io import parse_map_overrides
+    from scrape_excel_pipeline.scoring.metrics import parse_weights
+    from scrape_excel_pipeline.scoring.report import console_lines
+    from scrape_excel_pipeline.scoring.runner import run_score
+
+    try:
+        root = report_dir if report_dir is not None else _load_settings().data_dir / "scores"
+        run = run_score(
+            reference,
+            output,
+            overrides=parse_map_overrides(mapping),
+            region=region,
+            weights=parse_weights(weights),
+            report_root=root,
+        )
+    except Exception as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    for line in console_lines(run.result):
+        typer.echo(line)
+    if run.unmapped_columns:
+        unmapped = ", ".join(run.unmapped_columns).encode("ascii", "replace").decode("ascii")
+        typer.echo(f"  unmapped reference columns: {unmapped}")
+    typer.echo(f"  reports: {run.report_dir}")
+    if min_score is not None and run.result.score < min_score:
+        typer.echo(f"Score {run.result.score:.2f} is below --min-score {min_score:g}", err=True)
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":  # pragma: no cover

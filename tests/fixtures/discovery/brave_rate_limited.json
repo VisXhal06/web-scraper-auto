@@ -1,0 +1,1 @@
+{"type": "ErrorResponse", "error": {"id": "00000000-0000-0000-0000-000000000001", "status": 429, "code": "RATE_LIMITED", "detail": "Request rate limit exceeded for plan.", "meta": {"plan": "Free", "rate_limit": 1, "rate_current": 2}}, "time": 1766275200}
