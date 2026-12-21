@@ -100,7 +100,7 @@ src/scrape_excel_pipeline/
     sqlite_ops.py            shared SQLite helpers: migration runner, backups, health check, run lease
     bronze.py                gzip JSONL Bronze append/read/prune
 tests/                       fully offline tests + saved HTML/JSON fixtures
-docs/                        seven reference guides (see below)
+docs/                        eight reference guides (see below)
 ```
 
 Data layout:
@@ -225,6 +225,7 @@ uv run python -m pytest --record-mode=none
 - [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md) - operating rhythm, OpenCode V2 config, `.env` rules, free GitHub Actions automation, Streamlit UI.
 - [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) - company CSV enrichment, crawl bounds, role-mailbox PII policy, encoded-email redaction, CLI.
 - [docs/07_script_audit_and_scores.md](docs/07_script_audit_and_scores.md) - audit of the two downloaded scripts, benchmark evidence, scoring rubric, and replacement mapping.
+- [docs/08_runbook_commands.md](docs/08_runbook_commands.md) - copy-paste PowerShell runbook for this PC: niche catalog, dry run, live contacts runs, clean-data formats, re-run semantics, new niches, maintenance.
 
 ## Challenges and key decisions
 
