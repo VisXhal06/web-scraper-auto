@@ -28,6 +28,10 @@ export:
   default_formats: ["xlsx", "csv"]
   base_name: "central_catalog"
 
+# Contacts pipeline (`scrape-tool contacts`) storage backend: sqlite (default) or duckdb.
+contacts:
+  backend: "sqlite"
+
 # Runtime limits (zero-cost defaults; CLI flags / template settings can override).
 limits:
   max_pages: 5
@@ -37,6 +41,11 @@ limits:
   bronze_retention_days: 7
   queue_retention_days: 14
   dead_letter_retention_days: 30
+  change_history_retention_days: 180   # per-field change log rows
+  quarantine_retention_days: 30        # rejected rows in quarantine_log
+  delisted_retention_days: 90          # delisted clean_items (and their history)
+  runs_retention_days: 90              # run audit rows (recall baseline always kept)
+  run_lock_ttl_hours: 6                # stale run lock is taken over after this
 
 # Optional default delivery settings (documented for the ₹0 deployment workflow).
 delivery:

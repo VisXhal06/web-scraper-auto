@@ -16,6 +16,7 @@ import streamlit as st
 
 from scrape_excel_pipeline.config import load_settings
 from scrape_excel_pipeline.core.runner import PipelineRunner, RunOptions
+from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError
 from scrape_excel_pipeline.templates_engine import (
     get_keyword_groups,
     list_templates,
@@ -156,6 +157,13 @@ def main() -> None:
         with st.spinner("Running pipeline..."):
             try:
                 summary = PipelineRunner(settings).run(options)
+            except RunLockedError as exc:
+                st.warning(
+                    f"Another run for {template_name!r} is already in progress, so this run "
+                    "was not started. Wait for it to finish and try again.\n\n"
+                    f"Details: {exc}"
+                )
+                return
             except Exception as exc:
                 st.error(f"Run failed: {exc}")
                 return

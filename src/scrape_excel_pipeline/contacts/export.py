@@ -10,7 +10,7 @@ from typing import Any
 
 import polars as pl
 
-from scrape_excel_pipeline.contacts.storage import ContactStore
+from scrape_excel_pipeline.contacts.repository import ContactRepository
 from scrape_excel_pipeline.core.exporter import (
     SUPPORTED_FORMATS,
     build_quality_profile,
@@ -262,7 +262,7 @@ def _validate_formats(formats: Sequence[str]) -> list[str]:
 
 
 def export_contacts_bundle(
-    store: ContactStore,
+    store: ContactRepository,
     run_id: str,
     run_counts: dict[str, Any],
     gate_status: str,

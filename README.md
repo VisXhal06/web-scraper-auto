@@ -4,7 +4,7 @@ Zero-cost automated web scraping -> deterministic cleaning and validation -> per
 
 - Runtime cost: **Rs 0**. The pipeline is deterministic Python with **0 LLM calls**; OpenCode/free models are build-time maintenance tools only.
 - Python 3.13 managed by `uv`. HTTP uses `curl_cffi` with Chrome impersonation, `lxml.html` for HTML, `protego` for robots.txt.
-- Storage: per-template SQLite Silver DB (WAL + STRICT), compressed Bronze snapshots, atomic Gold exports.
+- Storage: per-template SQLite Silver DB (WAL + STRICT), optional DuckDB backend for the contacts pipeline, compressed Bronze snapshots, atomic Gold exports.
 
 ## Quick start
 
@@ -48,12 +48,17 @@ uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
 | Command | Purpose |
 | --- | --- |
 | `scrape-tool run` | Fetch -> Bronze -> clean/validate -> Silver SQLite -> Gold export. Flags: `-t/--template`, `-k/--keywords`, `-s/--sites`, `-f/--formats`, `--max-pages`, `--offline-dir`, `--dry-run`, `--config` |
-| `scrape-tool contacts` | Enrich a company CSV with own-site organisational emails/phones. Flags: `--catalog`, `--limit`, `-f/--formats`, `--offline-fixtures`, `--dry-run`, `--config` |
+| `scrape-tool contacts` | Enrich a company CSV with own-site organisational emails/phones. Flags: `--catalog`, `--limit`, `-f/--formats`, `--offline-fixtures`, `--dry-run`, `--backend sqlite\|duckdb`, `--config` |
 | `scrape-tool select` | Interactive questionary picker for template, keyword groups, keywords, sites, formats, confirm |
 | `scrape-tool convert` | Convert `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` to any supported output format; `--sheet`, `-o/--output` |
 | `scrape-tool new-template <name>` | Scaffold `templates/<name>/` from `_starter_template` |
 | `scrape-tool list-templates` | List valid templates and enabled source counts |
-| `scrape-tool prune` | Prune Bronze partitions, completed queue rows, dead letters; VACUUM if due. Optional `-t`, `--bronze-days`, `--queue-days`, `--dlq-days` |
+| `scrape-tool prune` | Prune Bronze partitions, completed queue rows, dead letters, old change history, quarantine, delisted items, and runs; VACUUM if due. Optional `-t`, `--bronze-days`, `--queue-days`, `--dlq-days` |
+| `scrape-tool db check -t X` | Silver DB health check: integrity, foreign keys, WAL checkpoint, schema version; exit 1 on any problem |
+| `scrape-tool db stats -t X` | Read-only: row counts, active vs delisted, size, schema version, run lock, last 5 runs |
+| `scrape-tool db history -t X --id ID` | Read-only: one item's change history in time order |
+| `scrape-tool db backup -t X [--keep 5]` | Consistent copy to `data/backups/<template>-<UTC ts>.db`, keep the newest N |
+| `scrape-tool db migrate -t X` | Apply pending schema migrations now and print from/to versions |
 
 Optional local UI:
 
@@ -68,7 +73,7 @@ uv run streamlit run app.py
 templates/<name>/            one folder per vertical: template.yaml, schema.py, adapters/*.py
 config/targets.yaml          global keyword groups, formats, limits, defaults
 src/scrape_excel_pipeline/
-  cli.py                     Typer CLI (run, select, convert, new-template, list-templates, prune)
+  cli.py                     Typer CLI (run, select, convert, new-template, list-templates, prune, db)
   config.py                  Settings from targets.yaml, .env, env vars
   models.py                  ParseOutcome, CleanRecord (Pydantic v2, extra="allow"), canonical_id/row_hash
   templates_engine.py        template loading, adapter importing, scaffolding
@@ -80,16 +85,19 @@ src/scrape_excel_pipeline/
     validator.py             Pydantic row gate/quarantine, RapidFuzz dedupe, Pandera contract, recall gate
     runner.py                PipelineRunner orchestration and gate-abort semantics
     exporter.py              XlsxWriter 5-tab workbook, CSV/TSV/JSON/JSONL/Parquet/ODS, converter
-  contacts/                  company CSV -> own-site contacts, PII edge policy, SQLite, Gold
+  contacts/                  company CSV -> own-site contacts, PII edge policy, SQLite/DuckDB, Gold
     catalog.py               CSV ingestion, URL normalization, domain dedupe
     extract.py               deterministic email/phone extraction with provenance
     classifier.py            transparent weighted IT-relevance classifier
     policy.py                role-mailbox PII policy and encoded-email redaction
     runner.py                ContactsRunner orchestration, crawl bounds, recall gate
-    storage.py               contacts SQLite schema, UPSERT, history, misses, delisting
+    repository.py            ContactRepository protocol shared by storage backends
+    storage.py               shared store logic + default SQLite schema/UPSERT/history/delisting
+    storage_duckdb.py        optional DuckDB backend (same schema semantics, --backend duckdb)
     export.py                5-tab Gold workbook and tabular bundle
   storage/
-    state_db.py              per-template SQLite schema, UPSERT, queue, history, retention, VACUUM
+    state_db.py              per-template SQLite schema + migrations, UPSERT, queue, history, retention, run lock, VACUUM
+    sqlite_ops.py            shared SQLite helpers: migration runner, backups, health check, run lease
     bronze.py                gzip JSONL Bronze append/read/prune
 tests/                       fully offline tests + saved HTML/JSON fixtures
 docs/                        seven reference guides (see below)
@@ -100,10 +108,12 @@ Data layout:
 | Layer | Location | Retention |
 | --- | --- | --- |
 | Bronze | `data/bronze/<template>/dt=YYYY-MM-DD/raw.jsonl.gz` | `BRONZE_RETENTION_DAYS` (7), pruned only after a successful run |
-| Silver | `data/silver/<template>.db` | Long-lived; completed queue rows 14 days, dead letters 30 days, weekly VACUUM |
+| Silver | `data/silver/<template>.db` | Long-lived; queue 14 d, dead letters 30 d, quarantine 30 d, delisted items 90 d, runs 90 d (recall baseline always kept), change history 180 d, weekly VACUUM |
+| Contacts Silver (optional DuckDB) | `data/duckdb/contacts.duckdb` | Long-lived; same tables and retention semantics as SQLite when `--backend duckdb` / `CONTACTS_BACKEND=duckdb` is selected |
+| Backups | `data/backups/<template>-*.db` | Pre-migration and `db backup` copies; newest 5 per template |
 | Gold | `data/gold/<template>/<base>.<ext>` | Latest validated snapshot; written atomically and untouched on failed/aborted runs |
 
-Raw HTML/JSON is never stored in SQLite. Each template owns one SQLite file so jobs, leads, and ecommerce never contend or share schema migrations. All tables are `STRICT`; connections set `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Clean rows are UPSERTed on `canonical_id`; per-field changes append to `change_history`; invalid rows go to `quarantine_log`; permanent failures go to `dead_letter_queue`. See [docs/01_database_architecture.md](docs/01_database_architecture.md).
+Raw HTML/JSON is never stored in SQLite. Each template owns one SQLite file so jobs, leads, and ecommerce never contend or share schema migrations. All tables are `STRICT`; connections set `journal_mode=WAL`, `foreign_keys=ON`, `busy_timeout=5000`. Clean rows are UPSERTed on `canonical_id`; per-field changes append to `change_history`; invalid rows go to `quarantine_log`; permanent failures go to `dead_letter_queue`. The schema is versioned with `PRAGMA user_version` and upgraded by additive migrations on open (backup first). Only one run per template can hold the run lock at a time. The `contacts` pipeline keeps SQLite as its default and also offers a DuckDB backend (`data/duckdb/contacts.duckdb`) with the same tables and semantics, selected with `--backend duckdb` or `CONTACTS_BACKEND=duckdb`. See [docs/01_database_architecture.md](docs/01_database_architecture.md).
 
 ### Runtime flow
 
@@ -154,11 +164,15 @@ and soft-block detection. It fetches the homepage plus at most 3 same-site
 contact/about pages, skips team and profile pages, and rejects redirects onto
 social or directory hosts.
 
-Outputs go to `data/silver/contacts.db` and
+Outputs go to `data/silver/contacts.db` (default SQLite) or
+`data/duckdb/contacts.duckdb` when `--backend duckdb` or
+`CONTACTS_BACKEND=duckdb` is selected, plus
 `data/gold/contacts/contacts_catalog.{xlsx,csv,...}`. The workbook has the same
 five formula-safe tabs. A recall gate prevents a run from overwriting previous
 Gold files when clean contacts are empty or drop more than 25% below the 7-day
-median.
+median. Both backends share the same schema, UPSERT, history, and delisting
+semantics; see [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) for
+backend selection and DuckDB limitations.
 
 See [docs/06_contacts_and_pii.md](docs/06_contacts_and_pii.md) for the full PII
 policy, CSV rules, and CLI reference.
@@ -179,7 +193,7 @@ Other formats: `.csv` (UTF-8 BOM, `Clean_Data`), `.tsv` (UTF-8 BOM), `.parquet` 
 
 - `.github/workflows/ci.yml`: on every pull request and on pushes to `main`/`development`, runs `uv sync --frozen --extra ods`, `ruff check`, `ruff format --check`, `mypy src tests`, and offline `pytest --record-mode=none`. Permissions: `contents: read`.
 - `.github/workflows/daily_scrape.yml`: daily 06:00 Asia/Kolkata schedule plus manual `workflow_dispatch` inputs (`template` - currently `ecommerce` only, `keyword_group`, `custom_keywords`, `formats`); runs the same gates, restores Silver state, runs the live scrape, uploads Silver state (30 days) and Gold artifacts (14 days). No LLM/paid calls in CI.
-- Silver persistence: `data/silver/<template>.db` is carried between runs as the `silver-<template>` artifact. Before the scrape, the workflow scans the last 20 successful runs on the same branch and downloads the newest one (empty DB on first run). After the scrape it uploads the DB only if `scrape-tool run` succeeded (it exits nonzero on `aborted_gate` or errors). This keeps the recall baseline, `Change_Log`, and delisting working in production.
+- Silver persistence: `data/silver/<template>.db` is carried between runs as the `silver-<template>` artifact. Before the scrape, the workflow scans the last 20 successful runs on the same branch and downloads the newest one (empty DB on first run). After the scrape, `scrape-tool db check` verifies integrity, foreign keys, and schema version and checkpoints the WAL. The DB is uploaded only if both `scrape-tool run` (nonzero on `aborted_gate` or errors) and `db check` succeeded. This keeps the recall baseline, `Change_Log`, and delisting working in production.
 - Alerts: set the `ALERT_WEBHOOK_URL` repository secret; the scrape step receives it as env `ALERT_WEBHOOK_URL`.
 - `AGENTS.md`: shared rules for uv gates, pure adapters, compliance, data quality, Excel safety, and repo hygiene.
 - `opencode.jsonc`: OpenCode V2 config pinned to `opencode/deepseek-v4.1-flash-free`; denies reads of `.env`/`*.env.*` while allowing `.env.example`; Playwright MCP disabled by default, Context7 MCP enabled.

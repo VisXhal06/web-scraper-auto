@@ -4,8 +4,9 @@ Per company: fetch the homepage plus up to ``max_extra_pages`` same-site
 contact/about pages through the shared fetcher (SSRF guard, robots.txt, pacing,
 retries, soft-block detection), extract contacts, apply the PII edge policy,
 archive redacted HTML to Bronze, classify IT relevance, validate rows, and
-UPSERT into the per-template SQLite store. Gold files are only written when the
-recall gate passes.
+UPSERT into the contacts Silver store (SQLite by default, optional DuckDB via
+``--backend duckdb`` / ``CONTACTS_BACKEND``). Gold files are only written when
+the recall gate passes.
 """
 
 from __future__ import annotations
@@ -55,7 +56,9 @@ from scrape_excel_pipeline.contacts.policy import (
     redact_text,
     redact_value,
 )
+from scrape_excel_pipeline.contacts.repository import ContactRepository
 from scrape_excel_pipeline.contacts.storage import ContactStore
+from scrape_excel_pipeline.contacts.storage_duckdb import DuckDBContactStore
 from scrape_excel_pipeline.core.cleaner import canonicalize_external_url, clean_text
 from scrape_excel_pipeline.core.exporter import SUPPORTED_FORMATS
 from scrape_excel_pipeline.core.fetcher import (
@@ -182,6 +185,7 @@ class ContactsRunOptions:
     run_id: str | None = None
     max_extra_pages: int = DEFAULT_MAX_EXTRA_PAGES
     base_name: str = DEFAULT_BASE_NAME
+    backend: str | None = None
 
 
 @dataclass
@@ -278,7 +282,7 @@ class ContactsRunner:
         settings: Settings,
         *,
         fetcher: Any | None = None,
-        store: ContactStore | None = None,
+        store: ContactRepository | None = None,
         now_fn: Callable[[], datetime] = utcnow,
     ) -> None:
         self.settings = settings
@@ -331,7 +335,7 @@ class ContactsRunner:
         crawl: _CompanyCrawl,
         page_kind: str,
         roots: set[str],
-        store: ContactStore,
+        store: ContactRepository,
         bronze: BronzeArchive,
         run_id: str,
         counts: Counter[str],
@@ -447,17 +451,30 @@ class ContactsRunner:
         return crawl
 
     # -------------------------------------------------------------------- run
+    def _resolve_backend(self, options: ContactsRunOptions) -> str:
+        backend = (options.backend or self.settings.contacts_backend).strip().lower()
+        valid = ("sqlite", "duckdb")
+        if backend not in valid:
+            raise ValueError(
+                f"Unsupported contacts storage backend {backend!r}; choose from: {', '.join(valid)}"
+            )
+        return backend
+
+    def _open_store(self, backend: str) -> ContactRepository:
+        if backend == "duckdb":
+            return DuckDBContactStore(self.settings.duckdb_dir / f"{TEMPLATE_NAME}.duckdb")
+        return ContactStore(self.settings.sqlite_dir / f"{TEMPLATE_NAME}.db")
+
     def run(self, options: ContactsRunOptions) -> ContactsRunSummary:
         """Execute one contacts run. Gate failures return ``aborted_gate`` with no Silver/Gold."""
         started = self._now()
+        backend = self._resolve_backend(options)
         formats = self._resolve_formats(options)
         catalog = load_catalog(options.catalog_path, limit=options.limit)
 
         owns_store = self._injected_store is None
-        store = (
-            self._injected_store
-            if self._injected_store is not None
-            else ContactStore(self.settings.sqlite_dir / f"{TEMPLATE_NAME}.db")
+        store: ContactRepository = (
+            self._injected_store if self._injected_store is not None else self._open_store(backend)
         )
         fetcher, owns_fetcher = self._make_fetcher(options)
         run_id = options.run_id or (
@@ -485,6 +502,7 @@ class ContactsRunner:
                     "formats": formats,
                     "offline": options.offline_dir is not None,
                     "max_extra_pages": options.max_extra_pages,
+                    "backend": backend,
                 },
             )
             run_created = True

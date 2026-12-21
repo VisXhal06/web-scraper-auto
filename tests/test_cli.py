@@ -244,7 +244,10 @@ def test_prune_command_reports_counts(_cli_env: Path) -> None:
     assert run.exit_code == 0, run.output
     result = runner.invoke(app, ["prune", "-t", "ecommerce"])
     assert result.exit_code == 0, result.output
-    assert "ecommerce: bronze=0 queue=0 dlq=0 vacuum=no" in result.output
+    assert (
+        "ecommerce: bronze=0 queue=0 dlq=0 history=0 quarantine=0 delisted=0 runs=0 vacuum=no"
+        in result.output
+    )
 
 
 def test_select_runs_pipeline_with_chosen_options(

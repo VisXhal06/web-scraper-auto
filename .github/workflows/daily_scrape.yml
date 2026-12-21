@@ -168,10 +168,18 @@ jobs:
             --keywords "$KEYWORDS" \
             --formats "$FORMATS"
 
-      # scrape-tool run exits nonzero on aborted_gate or any pipeline error, so
-      # only a successful run's Silver DB is persisted.
+      # Health check before persisting: integrity_check, foreign_key_check,
+      # wal_checkpoint(TRUNCATE) (folds the WAL into the .db), and schema
+      # version. Exits nonzero on any problem so a damaged DB is never uploaded.
+      - name: Check Silver database health
+        id: dbcheck
+        run: uv run --no-sync scrape-tool db check --template "$TEMPLATE"
+
+      # scrape-tool run exits nonzero on aborted_gate or any pipeline error, and
+      # db check exits nonzero on any DB problem, so only a successful run's
+      # healthy Silver DB is persisted.
       - name: Upload Silver state
-        if: steps.scrape.outcome == 'success'
+        if: steps.scrape.outcome == 'success' && steps.dbcheck.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: silver-${{ env.TEMPLATE }}

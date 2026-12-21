@@ -1,8 +1,9 @@
-"""Typer CLI: run, contacts, select, convert, new-template, list-templates, prune."""
+"""Typer CLI: run, contacts, select, convert, new-template, list-templates, prune, db."""
 
 from __future__ import annotations
 
 import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,8 +19,18 @@ from scrape_excel_pipeline.core.exporter import (
 )
 from scrape_excel_pipeline.core.runner import PipelineRunner, RunOptions, RunSummary
 from scrape_excel_pipeline.storage.bronze import BronzeArchive
-from scrape_excel_pipeline.storage.state_db import StateDB
+from scrape_excel_pipeline.storage.sqlite_ops import (
+    DEFAULT_BACKUP_KEEP,
+    SchemaTooNewError,
+    backup_database,
+    backup_name,
+    check_database,
+    prune_backups,
+    read_run_lease,
+)
+from scrape_excel_pipeline.storage.state_db import SCHEMA_VERSION, StateDB
 from scrape_excel_pipeline.templates_engine import (
+    TEMPLATE_NAME_RE,
     get_keyword_groups,
     list_templates,
     load_template,
@@ -176,6 +187,9 @@ def contacts_cmd(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Fetch/extract/gate without writing Silver or Gold files."
     ),
+    backend: str | None = typer.Option(
+        None, "--backend", help="Storage backend: sqlite (default) or duckdb."
+    ),
     config: Path | None = typer.Option(None, "--config", help="Path to targets.yaml."),
 ) -> None:
     """Enrich a company CSV with published organisational emails/phones (PII-filtered)."""
@@ -188,6 +202,7 @@ def contacts_cmd(
             formats=_split_csv(formats) or None,
             offline_dir=offline_fixtures.resolve() if offline_fixtures else None,
             dry_run=dry_run,
+            backend=backend,
         )
         summary = ContactsRunner(settings).run(options)
     except Exception as exc:
@@ -340,7 +355,10 @@ def prune_cmd(
     queue_days: int | None = typer.Option(None, "--queue-days", min=0),
     dlq_days: int | None = typer.Option(None, "--dlq-days", min=0),
 ) -> None:
-    """Prune old Bronze partitions, completed queue rows, and dead letters; vacuum if due."""
+    """Prune Bronze, queue, dead letters, history, quarantine, delisted items, runs; vacuum if due.
+
+    History/quarantine/delisted/runs use the configured retention settings.
+    """
     settings = _load_settings()
     now = datetime.now(UTC)
     names = [template] if template else list_templates(settings.templates_dir)
@@ -350,17 +368,221 @@ def prune_cmd(
     for name in names:
         removed = BronzeArchive(settings.bronze_dir, name).prune(b_days, today=now.date())
         db_path = settings.sqlite_dir / f"{name}.db"
-        queue_removed = dlq_removed = 0
+        queue_removed = dlq_removed = history_removed = 0
+        quarantine_removed = delisted_removed = runs_removed = 0
         vacuumed = False
         if db_path.exists():
-            with StateDB(db_path) as db:
+            with StateDB(db_path, backup_dir=settings.backup_dir) as db:
                 queue_removed = db.prune_queue(q_days, now)
                 dlq_removed = db.prune_dead_letters(d_days, now)
+                history_removed = db.prune_change_history(
+                    settings.change_history_retention_days, now
+                )
+                quarantine_removed = db.prune_quarantine(settings.quarantine_retention_days, now)
+                delisted_removed = db.prune_delisted(settings.delisted_retention_days, now)
+                runs_removed = db.prune_runs(settings.runs_retention_days, now)
                 vacuumed = db.vacuum_if_due(now)
         typer.echo(
             f"{name}: bronze={len(removed)} queue={queue_removed} dlq={dlq_removed} "
+            f"history={history_removed} quarantine={quarantine_removed} "
+            f"delisted={delisted_removed} runs={runs_removed} "
             f"vacuum={'yes' if vacuumed else 'no'}"
         )
+
+
+# ---------------------------------------------------------------- db sub-app
+db_app = typer.Typer(
+    help="Inspect and maintain per-template Silver SQLite databases (data/silver/<template>.db).",
+    no_args_is_help=True,
+)
+app.add_typer(db_app, name="db")
+
+_TEMPLATE_OPT = typer.Option(..., "-t", "--template", help="Template name.")
+
+
+def _template_db_path(settings: Settings, template: str) -> Path:
+    """Resolve an existing template DB; rejects unknown names (and path tricks)."""
+    if not TEMPLATE_NAME_RE.match(template) or template not in list_templates(
+        settings.templates_dir
+    ):
+        typer.echo(f"Error: unknown template {template!r}", err=True)
+        raise typer.Exit(code=1)
+    path = settings.sqlite_dir / f"{template}.db"
+    if not path.is_file():
+        typer.echo(f"Error: no database for template {template!r} at {path}", err=True)
+        raise typer.Exit(code=1)
+    return path
+
+
+def _connect_read_only(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _fmt_size(num_bytes: int) -> str:
+    size = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{num_bytes} B"  # pragma: no cover
+
+
+@db_app.command("check")
+def db_check_cmd(template: str = _TEMPLATE_OPT) -> None:
+    """Integrity, foreign-key, WAL checkpoint, and schema-version check (exit 1 on any problem)."""
+    settings = _load_settings()
+    path = _template_db_path(settings, template)
+    report = check_database(path, expected_version=SCHEMA_VERSION)
+    typer.echo(
+        f"{template}: {path} size={_fmt_size(report.size_bytes)} "
+        f"schema_version={report.user_version} integrity={report.integrity or 'n/a'}"
+    )
+    if not report.ok:
+        for problem in report.problems:
+            typer.echo(f"  PROBLEM: {problem}", err=True)
+        typer.echo(f"{template}: database check FAILED", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(f"{template}: database check OK")
+
+
+@db_app.command("stats")
+def db_stats_cmd(template: str = _TEMPLATE_OPT) -> None:
+    """Row counts, active vs delisted items, size, schema version, last 5 runs (read-only)."""
+    settings = _load_settings()
+    path = _template_db_path(settings, template)
+    wal = path.with_name(path.name + "-wal")
+    size = path.stat().st_size + (wal.stat().st_size if wal.is_file() else 0)
+    conn = _connect_read_only(path)
+    try:
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        tables = [
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        typer.echo(f"Database: {path}")
+        typer.echo(f"Size: {_fmt_size(size)}  Schema version: {version} (code: {SCHEMA_VERSION})")
+        typer.echo("")
+        typer.echo(f"{'table':<20} {'rows':>10}")
+        for table in tables:
+            count = int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
+            typer.echo(f"{table:<20} {count:>10}")
+        if "clean_items" in tables:
+            active, delisted = conn.execute(
+                "SELECT COALESCE(SUM(is_active=1), 0), COALESCE(SUM(is_active=0), 0) "
+                "FROM clean_items"
+            ).fetchone()
+            typer.echo("")
+            typer.echo(f"clean_items: active={int(active)} delisted={int(delisted)}")
+        if "meta" in tables:
+            lease = read_run_lease(conn)
+            if lease is None:
+                typer.echo("run_lock: none")
+            else:
+                typer.echo(
+                    f"run_lock: run={lease.get('run_id')} owner={lease.get('owner')} "
+                    f"expires={lease.get('expires_at_utc')}"
+                )
+        if "runs" in tables:
+            typer.echo("")
+            typer.echo("Last 5 runs:")
+            typer.echo(f"{'run_id':<44} {'status':<13} {'rows':>6}  started_at_utc")
+            for row in conn.execute(
+                "SELECT run_id, status, rows_clean, started_at_utc FROM runs "
+                "ORDER BY started_at_utc DESC, run_id DESC LIMIT 5"
+            ):
+                typer.echo(
+                    f"{row['run_id']:<44} {row['status']:<13} {int(row['rows_clean']):>6}  "
+                    f"{row['started_at_utc']}"
+                )
+    except sqlite3.DatabaseError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        conn.close()
+
+
+@db_app.command("history")
+def db_history_cmd(
+    template: str = _TEMPLATE_OPT,
+    canonical_id: str = typer.Option(..., "--id", help="canonical_id of the item."),
+) -> None:
+    """Show one item's change_history rows in time order (read-only)."""
+    settings = _load_settings()
+    path = _template_db_path(settings, template)
+    conn = _connect_read_only(path)
+    try:
+        rows = conn.execute(
+            "SELECT detected_at_utc, run_id, change_type, field_name, old_value, new_value "
+            "FROM change_history WHERE canonical_id=? ORDER BY detected_at_utc ASC, id ASC",
+            (canonical_id,),
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        conn.close()
+    if not rows:
+        typer.echo(f"No change history for {canonical_id!r} in {template}.")
+        return
+    typer.echo(f"Change history for {canonical_id!r} ({len(rows)} rows):")
+    for row in rows:
+        typer.echo(
+            f"{row['detected_at_utc']}  {row['change_type']:<9} {row['field_name']}: "
+            f"{row['old_value']!r} -> {row['new_value']!r}  (run {row['run_id']})"
+        )
+
+
+@db_app.command("backup")
+def db_backup_cmd(
+    template: str = _TEMPLATE_OPT,
+    keep: int = typer.Option(
+        DEFAULT_BACKUP_KEEP, "--keep", min=1, help="Backups to keep for this template."
+    ),
+) -> None:
+    """Consistent copy via the SQLite backup API into the backup dir; prune to --keep."""
+    settings = _load_settings()
+    path = _template_db_path(settings, template)
+    dest = settings.backup_dir / backup_name(template, datetime.now(UTC))
+    conn = _connect_read_only(path)
+    try:
+        written = backup_database(conn, dest)
+    except sqlite3.DatabaseError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        conn.close()
+    removed = prune_backups(settings.backup_dir, template, keep)
+    typer.echo(f"Backup written: {written}")
+    typer.echo(f"Pruned {len(removed)} old backup(s); keeping {keep}.")
+
+
+@db_app.command("migrate")
+def db_migrate_cmd(template: str = _TEMPLATE_OPT) -> None:
+    """Apply pending schema migrations now (they also run automatically on open)."""
+    settings = _load_settings()
+    path = _template_db_path(settings, template)
+    try:
+        with StateDB(path, backup_dir=settings.backup_dir, recover_on_open=False) as db:
+            result = db.migration_result
+    except (SchemaTooNewError, sqlite3.DatabaseError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if result is None:  # pragma: no cover - StateDB always records a result
+        raise typer.Exit(code=1)
+    if not result.applied:
+        typer.echo(f"{template}: schema already at version {result.to_version}; nothing to do.")
+        return
+    typer.echo(f"{template}: migrated schema v{result.from_version} -> v{result.to_version}")
+    for step in result.applied:
+        typer.echo(f"  applied {step}")
+    if result.backup_path is not None:
+        typer.echo(f"  pre-migration backup: {result.backup_path}")
 
 
 if __name__ == "__main__":  # pragma: no cover

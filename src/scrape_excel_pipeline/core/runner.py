@@ -224,7 +224,11 @@ class PipelineRunner:
         db = (
             self._injected_db
             if self._injected_db is not None
-            else StateDB(self.settings.sqlite_dir / f"{template.name}.db")
+            else StateDB(
+                self.settings.sqlite_dir / f"{template.name}.db",
+                backup_dir=self.settings.backup_dir,
+                recover_on_open=False,
+            )
         )
         fetcher, owns_fetcher = self._make_fetcher(options)
         run_id = options.run_id or (
@@ -236,6 +240,21 @@ class PipelineRunner:
             if owns_db:
                 db.close()
             raise ValueError(f"run_id {run_id!r} already exists")
+
+        # One run at a time per template DB. Acquired before the runs row exists,
+        # and before stale `processing` rows are recovered, so a refused second
+        # run never touches the live run's queue. Refusal is not a failed run:
+        # no runs row and no alert.
+        try:
+            db.acquire_run_lock(run_id, now_utc=started, ttl_hours=self.settings.run_lock_ttl_hours)
+        except Exception:
+            if owns_fetcher:
+                with contextlib.suppress(Exception):
+                    fetcher.close()
+            if owns_db:
+                db.close()
+            raise
+        db.recover_stale_processing(now_utc=started)
 
         summary = RunSummary(run_id=run_id, template=template.name, status="running")
         counts: dict[str, int] = {
@@ -545,6 +564,11 @@ class PipelineRunner:
             bronze.prune(self.settings.bronze_retention_days, today=finished.date())
             db.prune_queue(self.settings.queue_retention_days, finished)
             db.prune_dead_letters(self.settings.dead_letter_retention_days, finished)
+            db.prune_change_history(self.settings.change_history_retention_days, finished)
+            # Quarantine before runs: quarantine_log.run_id is a FK to runs.
+            db.prune_quarantine(self.settings.quarantine_retention_days, finished)
+            db.prune_delisted(self.settings.delisted_retention_days, finished)
+            db.prune_runs(self.settings.runs_retention_days, finished)
             db.vacuum_if_due(finished)
 
             summary.status = "success"
@@ -586,6 +610,10 @@ class PipelineRunner:
             )
             raise
         finally:
+            try:
+                db.release_run_lock(run_id)
+            except Exception:
+                logger.exception("run_lock_release_failed", run_id=run_id)
             if owns_fetcher:
                 with contextlib.suppress(Exception):
                     fetcher.close()

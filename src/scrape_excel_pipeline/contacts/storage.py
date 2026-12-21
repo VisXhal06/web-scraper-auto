@@ -1,8 +1,10 @@
-"""SQLite Silver store for company contact enrichment runs.
+"""Silver stores for company contact enrichment runs.
 
-Follows the project storage contract: WAL mode, foreign keys, busy timeout,
-STRICT tables, deterministic IDs, row-hash UPSERTs, per-field change history,
-quarantine logging, and dead-letter records for failed fetches.
+``ContactStore`` is the default SQLite backend: WAL mode, foreign keys, busy
+timeout, STRICT tables, deterministic IDs, row-hash UPSERTs, per-field change
+history, quarantine logging, and dead-letter records for failed fetches.
+``_ContactStoreBase`` holds the shared business logic reused by the optional
+DuckDB backend (``storage_duckdb.DuckDBContactStore``).
 """
 
 from __future__ import annotations
@@ -11,11 +13,12 @@ import hashlib
 import json
 import sqlite3
 import statistics
+from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -298,45 +301,34 @@ _CONTACT_HASH_FIELDS = (
 )
 
 
-class ContactStore:
-    """One SQLite database per contacts template."""
+class _ContactStoreBase(ABC):
+    """Shared schema, UPSERT, history, misses/delisting, and read logic."""
 
-    def __init__(self, db_path: Path | str) -> None:
-        self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(self.db_path), isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.initialize()
+    db_path: Path
 
-    def __enter__(self) -> ContactStore:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def close(self) -> None:
-        with suppress(sqlite3.Error):
-            self.conn.close()
+    @abstractmethod
+    def initialize(self) -> None: ...
 
-    @contextmanager
-    def _tx(self) -> Iterator[None]:
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except Exception:
-            self.conn.execute("ROLLBACK")
-            raise
-        else:
-            self.conn.execute("COMMIT")
+    @abstractmethod
+    def close(self) -> None: ...
 
-    def initialize(self) -> None:
-        self.conn.executescript(SCHEMA_SQL)
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA journal_mode=WAL")
+    @abstractmethod
+    def _exec(self, sql: str, params: Sequence[Any] = ()) -> None: ...
+
+    @abstractmethod
+    def _one(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None: ...
+
+    @abstractmethod
+    def _all(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    def _tx(self) -> AbstractContextManager[None]: ...
 
     # ------------------------------------------------------------------ runs
     def create_run(
@@ -346,7 +338,7 @@ class ContactStore:
         started_at_utc: datetime,
         config: dict[str, Any] | None = None,
     ) -> None:
-        self.conn.execute(
+        self._exec(
             "INSERT INTO runs (run_id, template_name, started_at_utc, status, config_json) "
             "VALUES (?, ?, ?, 'running', ?)",
             (run_id, template_name, _iso(started_at_utc), _dumps(config or {})),
@@ -369,7 +361,7 @@ class ContactStore:
         rows_delisted: int = 0,
         gate_reason: str | None = None,
     ) -> None:
-        self.conn.execute(
+        self._exec(
             "UPDATE runs SET finished_at_utc=?, status=?, companies_total=?, "
             "companies_fetched=?, companies_failed=?, contacts_clean=?, rows_new=?, "
             "rows_updated=?, rows_unchanged=?, rows_quarantined=?, rows_delisted=?, "
@@ -405,7 +397,7 @@ class ContactStore:
             if isinstance(raw_payload, str)
             else json.dumps(_jsonable(raw_payload), ensure_ascii=False, default=_json_default)
         )
-        self.conn.execute(
+        self._exec(
             "INSERT INTO quarantine_log (run_id, source_url, error_reason, raw_payload, "
             "logged_at_utc) VALUES (?, ?, ?, ?, ?)",
             (run_id, source_url, error_reason[:2000], payload[:100_000], _iso(logged_at_utc)),
@@ -420,7 +412,7 @@ class ContactStore:
         *,
         run_id: str | None = None,
     ) -> None:
-        self.conn.execute(
+        self._exec(
             "INSERT INTO dead_letter_queue (url_hash, url, http_status, error_message, "
             "failed_at_utc, run_id) VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(url_hash) DO UPDATE SET url=excluded.url, "
@@ -448,7 +440,7 @@ class ContactStore:
         new_value: str | None,
         detected_iso: str,
     ) -> None:
-        self.conn.execute(
+        self._exec(
             "INSERT INTO change_history (canonical_id, company_domain, run_id, change_type, "
             "field_name, old_value, new_value, detected_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -469,9 +461,9 @@ class ContactStore:
         new_hash = _row_hash(hash_core)
         evidence_json = _dumps(payload["it_evidence"])
         domain = payload["domain"]
-        existing = self.conn.execute("SELECT * FROM companies WHERE domain=?", (domain,)).fetchone()
+        existing = self._one("SELECT * FROM companies WHERE domain=?", (domain,))
         if existing is None:
-            self.conn.execute(
+            self._exec(
                 "INSERT INTO companies (domain, company_name, website_url, source_url, "
                 "crawl_status, pages_fetched, it_label, it_score, it_evidence_json, "
                 "primary_email, primary_phone, email_count, phone_count, row_hash, "
@@ -500,7 +492,7 @@ class ContactStore:
             )
             return "NEW"
         if str(existing["row_hash"]) == new_hash:
-            self.conn.execute(
+            self._exec(
                 "UPDATE companies SET last_seen_at_utc=?, last_run_id=?, miss_count=0, "
                 "is_active=1, updated_at_utc=? WHERE domain=?",
                 (observed_iso, run_id, observed_iso, domain),
@@ -516,7 +508,7 @@ class ContactStore:
                     old_value = []
             if _display(old_value) != _display(payload[field]):
                 changed_fields.append((field, old_value, payload[field]))
-        self.conn.execute(
+        self._exec(
             "UPDATE companies SET company_name=?, website_url=?, source_url=?, crawl_status=?, "
             "pages_fetched=?, it_label=?, it_score=?, it_evidence_json=?, primary_email=?, "
             "primary_phone=?, email_count=?, phone_count=?, row_hash=?, last_seen_at_utc=?, "
@@ -567,11 +559,9 @@ class ContactStore:
         evidence_json = _dumps(payload["it_evidence"])
         canonical_id = payload["canonical_id"]
         fetched_iso = _iso(payload["fetched_at_utc"])
-        existing = self.conn.execute(
-            "SELECT * FROM contacts WHERE canonical_id=?", (canonical_id,)
-        ).fetchone()
+        existing = self._one("SELECT * FROM contacts WHERE canonical_id=?", (canonical_id,))
         if existing is None:
-            self.conn.execute(
+            self._exec(
                 "INSERT INTO contacts (canonical_id, company_domain, company_name, website_url, "
                 "source_url, contact_type, contact_value, is_primary, confidence, methods_json, "
                 "sources_json, context, it_label, it_score, it_evidence_json, fetched_at_utc, "
@@ -604,7 +594,7 @@ class ContactStore:
             )
             return "NEW"
         if str(existing["row_hash"]) == new_hash:
-            self.conn.execute(
+            self._exec(
                 "UPDATE contacts SET fetched_at_utc=?, change_status='UNCHANGED', "
                 "last_seen_at_utc=?, last_run_id=?, miss_count=0, is_active=1, "
                 "updated_at_utc=? WHERE canonical_id=?",
@@ -640,7 +630,7 @@ class ContactStore:
                     old_value = []
             if _display(old_value) != _display(payload[field]):
                 changed_fields.append((field, old_value, payload[field]))
-        self.conn.execute(
+        self._exec(
             "UPDATE contacts SET company_domain=?, company_name=?, website_url=?, source_url=?, "
             "contact_type=?, contact_value=?, is_primary=?, confidence=?, methods_json=?, "
             "sources_json=?, context=?, it_label=?, it_score=?, it_evidence_json=?, "
@@ -759,9 +749,10 @@ class ContactStore:
             "companies_delisted": 0,
         }
         with self._tx():
-            rows = self.conn.execute(
-                "SELECT canonical_id, company_domain, miss_count FROM contacts WHERE is_active=1"
-            ).fetchall()
+            rows = self._all(
+                "SELECT canonical_id, company_domain, miss_count FROM contacts "
+                "WHERE is_active=1 ORDER BY canonical_id ASC"
+            )
             for row in rows:
                 canonical_id = str(row["canonical_id"])
                 if canonical_id in observed_contact_ids:
@@ -774,7 +765,7 @@ class ContactStore:
                 counts["contacts_marked_missing"] += 1
                 if misses >= threshold:
                     counts["contacts_delisted"] += 1
-                    self.conn.execute(
+                    self._exec(
                         "UPDATE contacts SET miss_count=?, is_active=0, change_status='DELISTED', "
                         "updated_at_utc=? WHERE canonical_id=?",
                         (misses, now_iso, canonical_id),
@@ -790,14 +781,14 @@ class ContactStore:
                         now_iso,
                     )
                 else:
-                    self.conn.execute(
+                    self._exec(
                         "UPDATE contacts SET miss_count=?, updated_at_utc=? WHERE canonical_id=?",
                         (misses, now_iso, canonical_id),
                     )
             if full_run:
-                company_rows = self.conn.execute(
-                    "SELECT domain, miss_count FROM companies WHERE is_active=1"
-                ).fetchall()
+                company_rows = self._all(
+                    "SELECT domain, miss_count FROM companies WHERE is_active=1 ORDER BY domain ASC"
+                )
                 for row in company_rows:
                     domain = str(row["domain"])
                     if domain in all_domains:
@@ -806,7 +797,7 @@ class ContactStore:
                     counts["companies_marked_missing"] += 1
                     if misses >= threshold:
                         counts["companies_delisted"] += 1
-                        self.conn.execute(
+                        self._exec(
                             "UPDATE companies SET miss_count=?, is_active=0, updated_at_utc=? "
                             "WHERE domain=?",
                             (misses, now_iso, domain),
@@ -822,7 +813,7 @@ class ContactStore:
                             now_iso,
                         )
                     else:
-                        self.conn.execute(
+                        self._exec(
                             "UPDATE companies SET miss_count=?, updated_at_utc=? WHERE domain=?",
                             (misses, now_iso, domain),
                         )
@@ -848,11 +839,11 @@ class ContactStore:
         if exclude_run_id is not None:
             sql += " AND run_id != ?"
             params.append(exclude_run_id)
-        rows = self.conn.execute(sql, params).fetchall()
+        rows = self._all(sql, params)
         values = [int(row["contacts_clean"]) for row in rows if int(row["contacts_clean"]) > 0]
         return float(statistics.median(values)) if values else None
 
-    def _contact_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _contact_dict(self, row: dict[str, Any]) -> dict[str, Any]:
         def load_list(column: str) -> list[str]:
             try:
                 loaded = json.loads(str(row[column] or "[]"))
@@ -886,18 +877,18 @@ class ContactStore:
 
     def fetch_contacts(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE is_active=1" if active_only else ""
-        rows = self.conn.execute(
+        rows = self._all(
             "SELECT * FROM contacts "
             f"{where} "
             "ORDER BY company_domain ASC, "
             "CASE contact_type WHEN 'email' THEN 0 ELSE 1 END, "
             "is_primary DESC, confidence DESC, contact_value ASC"
-        ).fetchall()
+        )
         return [self._contact_dict(row) for row in rows]
 
     def fetch_companies(self, active_only: bool = True) -> list[dict[str, Any]]:
         where = "WHERE is_active=1" if active_only else ""
-        rows = self.conn.execute(f"SELECT * FROM companies {where} ORDER BY domain ASC").fetchall()
+        rows = self._all(f"SELECT * FROM companies {where} ORDER BY domain ASC")
         output: list[dict[str, Any]] = []
         for row in rows:
             try:
@@ -929,11 +920,11 @@ class ContactStore:
 
     def fetch_change_history(self, run_id: str | None = None) -> list[dict[str, Any]]:
         if run_id is None:
-            rows = self.conn.execute("SELECT * FROM change_history ORDER BY id ASC").fetchall()
+            rows = self._all("SELECT * FROM change_history ORDER BY id ASC")
         else:
-            rows = self.conn.execute(
+            rows = self._all(
                 "SELECT * FROM change_history WHERE run_id=? ORDER BY id ASC", (run_id,)
-            ).fetchall()
+            )
         return [
             {
                 "canonical_id": row["canonical_id"],
@@ -950,11 +941,11 @@ class ContactStore:
 
     def fetch_quarantine(self, run_id: str | None = None) -> list[dict[str, Any]]:
         if run_id is None:
-            rows = self.conn.execute("SELECT * FROM quarantine_log ORDER BY id ASC").fetchall()
+            rows = self._all("SELECT * FROM quarantine_log ORDER BY id ASC")
         else:
-            rows = self.conn.execute(
+            rows = self._all(
                 "SELECT * FROM quarantine_log WHERE run_id=? ORDER BY id ASC", (run_id,)
-            ).fetchall()
+            )
         return [
             {
                 "run_id": row["run_id"],
@@ -967,9 +958,7 @@ class ContactStore:
         ]
 
     def fetch_dead_letters(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM dead_letter_queue ORDER BY failed_at_utc ASC, url ASC"
-        ).fetchall()
+        rows = self._all("SELECT * FROM dead_letter_queue ORDER BY failed_at_utc ASC, url ASC")
         return [
             {
                 "url": row["url"],
@@ -982,7 +971,7 @@ class ContactStore:
         ]
 
     def fetch_run(self, run_id: str) -> dict[str, Any] | None:
-        row = self.conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        row = self._one("SELECT * FROM runs WHERE run_id=?", (run_id,))
         if row is None:
             return None
         return {
@@ -1002,6 +991,53 @@ class ContactStore:
             "rows_delisted": int(row["rows_delisted"]),
             "gate_reason": row["gate_reason"],
         }
+
+
+class ContactStore(_ContactStoreBase):
+    """One SQLite database per contacts template."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn: sqlite3.Connection = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.initialize()
+
+    def close(self) -> None:
+        with suppress(sqlite3.Error):
+            self.conn.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+        else:
+            self.conn.execute("COMMIT")
+
+    def initialize(self) -> None:
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+
+    def _exec(self, sql: str, params: Sequence[Any] = ()) -> None:
+        self.conn.execute(sql, params)
+
+    def _one(self, sql: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
+        row = self.conn.execute(sql, params).fetchone()
+        if row is None:
+            return None
+        return dict(row)
+
+    def _all(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.conn.execute(sql, params)]
 
 
 __all__ = ["ContactStore", "SCHEMA_SQL", "_ensure_utc"]

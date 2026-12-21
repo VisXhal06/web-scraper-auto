@@ -23,6 +23,7 @@ from scrape_excel_pipeline.contacts.runner import (
     discover_contact_links,
 )
 from scrape_excel_pipeline.contacts.storage import ContactStore
+from scrape_excel_pipeline.contacts.storage_duckdb import DuckDBContactStore
 from scrape_excel_pipeline.core.fetcher import FetchResult, FixtureFetcher, load_fixture_manifest
 from scrape_excel_pipeline.storage.bronze import read_records
 
@@ -332,9 +333,84 @@ def test_redirect_to_social_host_is_rejected(
     assert all("facebook.com" not in r["final_url"] for r in read_records(bronze))
 
 
+def test_offline_run_with_duckdb_backend(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings(contacts_backend="duckdb")
+    summary = _run(settings, clock, run_id="d1")
+    assert summary.status == "success"
+    assert (summary.rows_new, summary.rows_updated, summary.rows_unchanged) == (8, 0, 0)
+    duck_path = settings.duckdb_dir / "contacts.duckdb"
+    assert duck_path.is_file()
+    assert not (settings.sqlite_dir / "contacts.db").exists()
+    gold = settings.gold_dir / "contacts"
+    assert sorted(p.name for p in gold.iterdir()) == [
+        "contacts_catalog.csv",
+        "contacts_catalog.xlsx",
+    ]
+    with DuckDBContactStore(duck_path) as store:
+        contacts = store.fetch_contacts()
+        assert len(contacts) == 8
+        labels = {c["domain"]: c["it_label"] for c in store.fetch_companies()}
+        assert labels == {
+            "acmesoft.test": "IT_RELEVANT",
+            "brewcafe.test": "NON_IT",
+            "nimbuslabs.test": "IT_RELEVANT",
+        }
+        run = store.fetch_run("d1")
+        assert run is not None and run["status"] == "success"
+        dead = store.fetch_dead_letters()
+        assert [(d["url"], d["http_status"]) for d in dead] == [("https://deadsite.test/", 404)]
+
+    clock.advance(days=1)
+    second = _run(settings, clock, run_id="d2")
+    assert second.status == "success"
+    assert (second.rows_new, second.rows_updated, second.rows_unchanged) == (0, 0, 8)
+    assert second.rows_delisted == 0
+    assert not (settings.sqlite_dir / "contacts.db").exists()
+    with DuckDBContactStore(duck_path) as store:
+        active = store.fetch_contacts()
+        assert len(active) == 8
+        assert all(c["miss_count"] == 0 for c in active)
+        assert all(c["change_status"] == "UNCHANGED" for c in active)
+        run = store.fetch_run("d2")
+        assert run is not None and run["status"] == "success"
+
+
+def test_duckdb_option_overrides_sqlite_default(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings()
+    assert settings.contacts_backend == "sqlite"
+    summary = _run(settings, clock, run_id="dopt", backend="duckdb")
+    assert summary.status == "success"
+    duck_path = settings.duckdb_dir / "contacts.duckdb"
+    assert duck_path.is_file()
+    assert not (settings.sqlite_dir / "contacts.db").exists()
+    with DuckDBContactStore(duck_path) as store:
+        assert len(store.fetch_contacts()) == 8
+
+
+def test_invalid_backend_raises_before_opening_store(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings()
+    with pytest.raises(ValueError, match="sqlite, duckdb"):
+        _run(settings, clock, run_id="bad", backend="nope")
+    assert not (settings.sqlite_dir / "contacts.db").exists()
+    assert not (settings.duckdb_dir / "contacts.duckdb").exists()
+
+
 @pytest.fixture
 def _cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    for key in ("SQLITE_DIR", "BRONZE_DIR", "GOLD_DIR", "TEMPLATES_DIR"):
+    for key in (
+        "SQLITE_DIR",
+        "DUCKDB_DIR",
+        "CONTACTS_BACKEND",
+        "BRONZE_DIR",
+        "GOLD_DIR",
+        "TEMPLATES_DIR",
+    ):
         monkeypatch.delenv(key, raising=False)
     data_dir = tmp_path / "data"
     monkeypatch.setenv("DATA_DIR", str(data_dir))
@@ -362,6 +438,43 @@ def test_cli_contacts_offline(_cli_env: Path) -> None:
     assert "-> success" in result.output
     assert "personal_emails_dropped=4" in result.output
     assert (_cli_env / "gold" / "contacts" / "contacts_catalog.xlsx").is_file()
+
+
+def test_cli_contacts_duckdb_backend(_cli_env: Path) -> None:
+    result = CliRunner().invoke(
+        app,
+        [
+            "contacts",
+            "--catalog",
+            str(CATALOG),
+            "--offline-fixtures",
+            str(FIXTURES),
+            "--formats",
+            "xlsx,csv",
+            "--backend",
+            "duckdb",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "-> success" in result.output
+    duck_path = _cli_env / "duckdb" / "contacts.duckdb"
+    assert duck_path.is_file()
+    assert not (_cli_env / "silver" / "contacts.db").exists()
+    assert (_cli_env / "gold" / "contacts" / "contacts_catalog.xlsx").is_file()
+    with DuckDBContactStore(duck_path) as store:
+        assert len(store.fetch_contacts()) == 8
+
+
+def test_cli_contacts_invalid_backend_exits_nonzero(_cli_env: Path) -> None:
+    result = CliRunner().invoke(
+        app,
+        ["contacts", "--catalog", str(CATALOG), "--backend", "nope"],
+    )
+    assert result.exit_code == 1
+    assert "Unsupported contacts storage backend 'nope'" in result.output
+    assert "sqlite, duckdb" in result.output
+    assert not (_cli_env / "duckdb" / "contacts.duckdb").exists()
+    assert not (_cli_env / "silver" / "contacts.db").exists()
 
 
 def test_cli_contacts_failures_exit_nonzero(_cli_env: Path, tmp_path: Path) -> None:

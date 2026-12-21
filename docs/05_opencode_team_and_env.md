@@ -11,7 +11,8 @@ validation, storage, and export are deterministic Python.
 | Daily (automated) | GitHub Actions cron at 06:00 Asia/Kolkata | Runs ruff/mypy/offline pytest gates, restores the Silver DB artifact, live scrape for selected template/keywords/formats, uploads Silver state (30 days) and Gold artifacts (14 days) |
 | Every PR / push to `main`, `development` | GitHub Actions `ci.yml` | Runs ruff check, ruff format check, mypy, offline pytest |
 | Daily (human) | Operator | Downloads artifacts, scans `Summary_KPIs` and `Quality_Report`, checks `Quarantine_Log` and failed-run alerts |
-| Weekly | Operator + agent | Reviews blocked URLs / dead letters, near-duplicate logs, template fill rates, and prunes old retention data when needed |
+| Weekly | Operator + agent | Reviews blocked URLs / dead letters (`failure_count` shows repeat offenders), near-duplicate logs, template fill rates; runs `scrape-tool db stats -t <template>` to watch table growth and the run lock; prunes old retention data when needed |
+| Before a schema change / risky repair | Operator | `scrape-tool db backup -t <template>`, then `db migrate` and `db check` |
 | Repair / new site | Builder + `@reviewer` | Capture one fixture page + manifest, write pure adapter + Pydantic model, add offline tests, run gates, review, PR into `development` |
 
 The reviewer agent (`.opencode/agents/reviewer.md`) is read-only: edit and
@@ -77,11 +78,19 @@ empty `.env`.
 | `APP_ENV`, `LOG_LEVEL` | `development`, `INFO` | Logging/context |
 | `DATA_DIR` | `data` | Root for generated data |
 | `SQLITE_DIR` | `data/silver` | Per-template SQLite databases |
+| `DUCKDB_DIR` | `data/duckdb` | Optional DuckDB contacts database directory (`contacts.duckdb`) |
+| `CONTACTS_BACKEND` | `sqlite` | Contacts Silver backend: `sqlite` or `duckdb` |
 | `BRONZE_DIR` | `data/bronze` | Gzip JSONL raw snapshots |
 | `GOLD_DIR` | `data/gold` | Exported workbooks/data files |
+| `BACKUP_DIR` | `data/backups` | Pre-migration and `scrape-tool db backup` copies |
 | `BRONZE_RETENTION_DAYS` | `7` | Raw snapshot retention |
 | `QUEUE_RETENTION_DAYS` | `14` | Completed queue row retention |
 | `DEAD_LETTER_RETENTION_DAYS` | `30` | Failed URL retention |
+| `CHANGE_HISTORY_RETENTION_DAYS` | `180` | Per-field change log retention |
+| `QUARANTINE_RETENTION_DAYS` | `30` | Rejected-row log retention |
+| `DELISTED_RETENTION_DAYS` | `90` | Delisted item retention (with their history) |
+| `RUNS_RETENTION_DAYS` | `90` | Run audit retention (recall baseline always kept) |
+| `RUN_LOCK_TTL_HOURS` | `6` | A run lock older than this is taken over |
 | `DEFAULT_TIMEZONE` | `Asia/Kolkata` | Display/log context; storage is UTC |
 | `MAX_PAGES` | `5` | Global default page cap |
 | `MIN_DELAY_S` | `1.5` | Per-domain pacing floor |
@@ -100,7 +109,9 @@ Rules:
 - `opencode.jsonc` denies reads of real env files; reviewer never reads
   secrets.
 - GitHub Actions uses Repository Secrets/variables only; never echo secrets in
-  logs or prompts.
+  logs or prompts. Required repository secrets: none (the pipeline runs with an
+  empty `.env` and zero-cost defaults). Optional: `ALERT_WEBHOOK_URL` for
+  failure notifications.
 - Removed dependency: `selectolax` is blocked by Application Control on the
   target machine and has been removed from `pyproject.toml`/`uv.lock`; HTML is
   parsed with `lxml.html` via `core/html_doc.py::parse_html_document`.
@@ -146,8 +157,12 @@ can be evicted):
    (first run, or all expired) the run continues with an empty Silver DB.
 2. Run: `scrape-tool run` exits nonzero on `aborted_gate` and on any pipeline
    error (the run is recorded as `failed`).
-3. Save: only when the scrape step succeeded, `data/silver/<template>.db*` is
-   uploaded as `silver-<template>` with `retention-days: 30`.
+3. Check: `scrape-tool db check --template "$TEMPLATE"` (step id `dbcheck`)
+   runs integrity and foreign-key checks, checkpoints the WAL into the `.db`,
+   and verifies the schema version. It exits nonzero on any problem.
+4. Save: only when both the scrape step and `dbcheck` succeeded,
+   `data/silver/<template>.db*` is uploaded as `silver-<template>` with
+   `retention-days: 30`.
 
 This keeps the 7-day recall baseline, `change_history`/`Change_Log`, and
 delisting after `delist_after_misses` working across scheduled runs. If no
@@ -164,6 +179,11 @@ Local equivalents:
 uv run scrape-tool run -t ecommerce --offline-dir tests\fixtures\books --formats xlsx,csv
 uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
 uv run scrape-tool prune
+uv run scrape-tool db check -t ecommerce
+uv run scrape-tool db stats -t ecommerce
+uv run scrape-tool db history -t ecommerce --id <canonical_id>
+uv run scrape-tool db backup -t ecommerce --keep 5
+uv run scrape-tool db migrate -t ecommerce
 ```
 
 ## 6. Optional Streamlit UI (`app.py`)

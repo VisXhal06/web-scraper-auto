@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from scrape_excel_pipeline import config as config_module
 from scrape_excel_pipeline.config import Settings, load_settings
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,15 @@ FIXED_NOW = datetime(2026, 12, 18, 9, 30, 45, tzinfo=UTC)
 def _no_ambient_alert_webhook(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep a developer's ALERT_WEBHOOK_URL (env or .env) out of every offline test."""
     monkeypatch.setenv("ALERT_WEBHOOK_URL", "")
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a developer's local .env out of tests that isolate settings via env vars.
+
+    Tests that exercise .env loading opt back in explicitly (see tests/test_config.py).
+    """
+    monkeypatch.setattr(config_module, "load_dotenv", lambda *args, **kwargs: False)
 
 
 @pytest.fixture(scope="session")
@@ -41,6 +51,9 @@ def make_settings(tmp_path: Path, project_root: Path) -> Callable[..., Settings]
             sqlite_dir=data_dir / "silver",
             bronze_dir=data_dir / "bronze",
             gold_dir=data_dir / "gold",
+            backup_dir=data_dir / "backups",
+            duckdb_dir=data_dir / "duckdb",
+            contacts_backend="sqlite",
             min_delay_s=0.0,
         )
         return replace(isolated, **overrides) if overrides else isolated

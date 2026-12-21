@@ -33,11 +33,19 @@ class Settings:
     sqlite_dir: Path
     bronze_dir: Path
     gold_dir: Path
+    backup_dir: Path
+    duckdb_dir: Path
     env: str
     log_level: str
     bronze_retention_days: int
     queue_retention_days: int
     dead_letter_retention_days: int
+    change_history_retention_days: int
+    quarantine_retention_days: int
+    delisted_retention_days: int
+    runs_retention_days: int
+    run_lock_ttl_hours: float
+    contacts_backend: str
     default_timezone: str
     default_formats: tuple[str, ...]
     available_formats: tuple[str, ...]
@@ -111,6 +119,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
     targets = load_yaml(config_path)
     export_cfg = targets.get("export") or {}
     limits_cfg = targets.get("limits") or {}
+    contacts_cfg = targets.get("contacts") or {}
 
     available = _string_tuple(export_cfg.get("available_formats"), DEFAULT_AVAILABLE_FORMATS)
     defaults = _string_tuple(export_cfg.get("default_formats"), DEFAULT_FORMATS)
@@ -120,6 +129,11 @@ def load_settings(project_root: Path | None = None) -> Settings:
     sqlite_dir = _resolve_under(root, _env_str("SQLITE_DIR", str(data_dir / "silver")))
     bronze_dir = _resolve_under(root, _env_str("BRONZE_DIR", str(data_dir / "bronze")))
     gold_dir = _resolve_under(root, _env_str("GOLD_DIR", str(data_dir / "gold")))
+    backup_dir = _resolve_under(root, _env_str("BACKUP_DIR", str(data_dir / "backups")))
+    duckdb_dir = _resolve_under(root, _env_str("DUCKDB_DIR", str(data_dir / "duckdb")))
+    contacts_backend = (
+        _env_str("CONTACTS_BACKEND", str(contacts_cfg.get("backend") or "sqlite")).strip().lower()
+    )
 
     return Settings(
         project_root=root,
@@ -129,6 +143,8 @@ def load_settings(project_root: Path | None = None) -> Settings:
         sqlite_dir=sqlite_dir,
         bronze_dir=bronze_dir,
         gold_dir=gold_dir,
+        backup_dir=backup_dir,
+        duckdb_dir=duckdb_dir,
         env=_env_str("APP_ENV", "development"),
         log_level=_env_str("LOG_LEVEL", "INFO").upper(),
         bronze_retention_days=_env_int(
@@ -140,6 +156,23 @@ def load_settings(project_root: Path | None = None) -> Settings:
         dead_letter_retention_days=_env_int(
             "DEAD_LETTER_RETENTION_DAYS", int(limits_cfg.get("dead_letter_retention_days", 30))
         ),
+        change_history_retention_days=_env_int(
+            "CHANGE_HISTORY_RETENTION_DAYS",
+            int(limits_cfg.get("change_history_retention_days", 180)),
+        ),
+        quarantine_retention_days=_env_int(
+            "QUARANTINE_RETENTION_DAYS", int(limits_cfg.get("quarantine_retention_days", 30))
+        ),
+        delisted_retention_days=_env_int(
+            "DELISTED_RETENTION_DAYS", int(limits_cfg.get("delisted_retention_days", 90))
+        ),
+        runs_retention_days=_env_int(
+            "RUNS_RETENTION_DAYS", int(limits_cfg.get("runs_retention_days", 90))
+        ),
+        run_lock_ttl_hours=_env_float(
+            "RUN_LOCK_TTL_HOURS", float(limits_cfg.get("run_lock_ttl_hours", 6))
+        ),
+        contacts_backend=contacts_backend,
         default_timezone=_env_str(
             "DEFAULT_TIMEZONE", str(limits_cfg.get("timezone", "Asia/Kolkata"))
         ),

@@ -15,6 +15,16 @@ from pathlib import Path
 from typing import Any
 
 from scrape_excel_pipeline.models import CORE_FIELDS, compute_row_hash, utcnow
+from scrape_excel_pipeline.storage.sqlite_ops import (
+    Migration,
+    MigrationResult,
+    acquire_run_lease,
+    apply_migrations,
+    lease_is_live,
+    read_run_lease,
+    release_run_lease,
+    sql_migration,
+)
 
 _META_KEYS_IGNORED = {
     "extra_attributes",
@@ -28,6 +38,9 @@ _META_KEYS_IGNORED = {
     "last_run_id",
 }
 
+# Schema version 1: the original (pre-migration) schema. FROZEN: never edit this
+# text, because migration 1 must stay identical for databases already at v1+.
+# Add every schema change as a new, additive migration in MIGRATIONS below.
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -127,6 +140,27 @@ CREATE TABLE IF NOT EXISTS dead_letter_queue (
     run_id TEXT
 ) STRICT;
 """
+
+_V2_DEAD_LETTER_COUNTS = """
+ALTER TABLE dead_letter_queue ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE dead_letter_queue ADD COLUMN first_failed_at_utc TEXT;
+UPDATE dead_letter_queue SET first_failed_at_utc = failed_at_utc
+    WHERE first_failed_at_utc IS NULL;
+"""
+
+_V3_RETENTION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_change_history_canonical ON change_history(canonical_id);
+CREATE INDEX IF NOT EXISTS idx_change_history_detected ON change_history(detected_at_utc);
+CREATE INDEX IF NOT EXISTS idx_quarantine_logged ON quarantine_log(logged_at_utc);
+CREATE INDEX IF NOT EXISTS idx_clean_items_active_seen ON clean_items(is_active, last_seen_at_utc);
+"""
+
+MIGRATIONS: tuple[Migration, ...] = (
+    sql_migration(1, "baseline_schema", SCHEMA_SQL),
+    sql_migration(2, "dead_letter_failure_count", _V2_DEAD_LETTER_COUNTS),
+    sql_migration(3, "retention_indexes", _V3_RETENTION_INDEXES),
+)
+SCHEMA_VERSION = MIGRATIONS[-1].version
 
 
 def url_hash(url: str) -> str:
@@ -235,17 +269,39 @@ class QueuedURL:
 class StateDB:
     """SQLite state store for one template (queue, clean items, history, logs)."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        backup_dir: Path | str | None = None,
+        recover_on_open: bool = True,
+    ) -> None:
+        """Open (and migrate) one template DB.
+
+        ``backup_dir`` receives a pre-migration backup when an existing DB is
+        upgraded; it defaults to ``<db_dir>/../backups`` (``data/backups``).
+        ``recover_on_open=False`` lets the runner reset stale ``processing``
+        rows only after it holds the run lock. Default opens also skip the
+        reset while another run holds a live lock, so its in-flight rows stay.
+        """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.backup_dir = (
+            Path(backup_dir) if backup_dir is not None else self.db_path.parent.parent / "backups"
+        )
+        self.migration_result: MigrationResult | None = None
         self.conn = sqlite3.connect(str(self.db_path), isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.initialize()
-        self.recover_stale_processing()
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.initialize()
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            if recover_on_open and not lease_is_live(read_run_lease(self.conn), utcnow()):
+                self.recover_stale_processing()
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> StateDB:
         return self
@@ -268,16 +324,53 @@ class StateDB:
         else:
             self.conn.execute("COMMIT")
 
-    def initialize(self) -> None:
-        """Create tables (idempotent) and ensure PRAGMAs are active."""
-        self.conn.executescript(SCHEMA_SQL)
+    def initialize(self) -> MigrationResult:
+        """Apply pending schema migrations, then ensure PRAGMAs are active.
+
+        The version check runs before any write, so a too-new database raises
+        ``SchemaTooNewError`` and is left untouched.
+        """
+        self.migration_result = apply_migrations(
+            self.conn,
+            MIGRATIONS,
+            db_label=str(self.db_path),
+            backup_dir=self.backup_dir,
+        )
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
+        return self.migration_result
+
+    @property
+    def schema_version(self) -> int:
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    # ------------------------------------------------------------- run lock
+    def acquire_run_lock(
+        self,
+        run_id: str,
+        *,
+        now_utc: datetime,
+        ttl_hours: float,
+        owner: str | None = None,
+    ) -> dict[str, str]:
+        """Take the one-run-per-template lease; raises ``RunLockedError`` if held."""
+        return acquire_run_lease(
+            self.conn,
+            run_id,
+            now=_ensure_utc(now_utc, "now_utc"),
+            ttl=timedelta(hours=float(ttl_hours)),
+            owner=owner,
+            db_label=f"Template database {self.db_path.name}",
+        )
+
+    def release_run_lock(self, run_id: str) -> bool:
+        """Release the lease only when ``run_id`` still owns it."""
+        return release_run_lease(self.conn, run_id)
 
     # ------------------------------------------------------------------ runs
-    def recover_stale_processing(self) -> int:
+    def recover_stale_processing(self, now_utc: datetime | None = None) -> int:
         """Reset queue rows left in ``processing`` by a crashed/closed run."""
-        now = _iso(utcnow())
+        now = _iso(now_utc or utcnow())
         cursor = self.conn.execute(
             "UPDATE url_queue SET status='pending', run_id=NULL, updated_at_utc=? "
             "WHERE status='processing'",
@@ -428,23 +521,48 @@ class StateDB:
         adapter_name: str | None = None,
         run_id: str | None = None,
     ) -> None:
+        """Record a failed URL; repeats bump ``failure_count`` and keep the first failure time."""
+        failed_iso = _iso(failed_at_utc)
         self.conn.execute(
             "INSERT INTO dead_letter_queue (url_hash, url, http_status, error_message, "
-            "failed_at_utc, adapter_name, run_id) VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "failed_at_utc, adapter_name, run_id, failure_count, first_failed_at_utc) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) "
             "ON CONFLICT(url_hash) DO UPDATE SET url=excluded.url, "
             "http_status=excluded.http_status, error_message=excluded.error_message, "
             "failed_at_utc=excluded.failed_at_utc, adapter_name=excluded.adapter_name, "
-            "run_id=excluded.run_id",
+            "run_id=excluded.run_id, "
+            "failure_count=dead_letter_queue.failure_count + 1, "
+            "first_failed_at_utc=COALESCE(dead_letter_queue.first_failed_at_utc, "
+            "excluded.first_failed_at_utc)",
             (
                 url_hash(url),
                 url,
                 int(http_status) if http_status is not None else None,
                 error_message[:4000],
-                _iso(failed_at_utc),
+                failed_iso,
                 adapter_name,
                 run_id,
+                failed_iso,
             ),
         )
+
+    def fetch_dead_letters(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM dead_letter_queue ORDER BY failed_at_utc ASC, url_hash ASC"
+        ).fetchall()
+        return [
+            {
+                "url": row["url"],
+                "http_status": row["http_status"],
+                "error_message": row["error_message"],
+                "failed_at_utc": _parse_dt(row["failed_at_utc"]),
+                "first_failed_at_utc": _parse_dt(row["first_failed_at_utc"]),
+                "failure_count": int(row["failure_count"]),
+                "adapter_name": row["adapter_name"],
+                "run_id": row["run_id"],
+            }
+            for row in rows
+        ]
 
     # ---------------------------------------------------------------- quarantine
     def add_quarantine(
@@ -859,6 +977,58 @@ class StateDB:
         cutoff = _iso(_ensure_utc(now_utc, "now_utc") - timedelta(days=days))
         cursor = self.conn.execute(
             "DELETE FROM dead_letter_queue WHERE failed_at_utc < ?", (cutoff,)
+        )
+        return int(cursor.rowcount or 0)
+
+    def prune_change_history(self, days: int, now_utc: datetime) -> int:
+        """Delete change_history rows detected before ``now - days``."""
+        cutoff = _iso(_ensure_utc(now_utc, "now_utc") - timedelta(days=days))
+        cursor = self.conn.execute(
+            "DELETE FROM change_history WHERE detected_at_utc < ?", (cutoff,)
+        )
+        return int(cursor.rowcount or 0)
+
+    def prune_quarantine(self, days: int, now_utc: datetime) -> int:
+        """Delete quarantine_log rows logged before ``now - days``."""
+        cutoff = _iso(_ensure_utc(now_utc, "now_utc") - timedelta(days=days))
+        cursor = self.conn.execute("DELETE FROM quarantine_log WHERE logged_at_utc < ?", (cutoff,))
+        return int(cursor.rowcount or 0)
+
+    def prune_delisted(self, days: int, now_utc: datetime) -> int:
+        """Delete delisted items last seen before ``now - days`` plus their history."""
+        cutoff = _iso(_ensure_utc(now_utc, "now_utc") - timedelta(days=days))
+        with self._tx():
+            self.conn.execute(
+                "DELETE FROM change_history WHERE canonical_id IN ("
+                "SELECT canonical_id FROM clean_items WHERE is_active=0 AND last_seen_at_utc < ?)",
+                (cutoff,),
+            )
+            cursor = self.conn.execute(
+                "DELETE FROM clean_items WHERE is_active=0 AND last_seen_at_utc < ?", (cutoff,)
+            )
+        return int(cursor.rowcount or 0)
+
+    def prune_runs(self, days: int, now_utc: datetime, *, baseline_days: int = 7) -> int:
+        """Delete finished runs older than ``now - days`` that nothing still needs.
+
+        Always kept: successful runs finished inside the recall-baseline window
+        (``baseline_days``, matching :meth:`get_run_baseline`), the most recent
+        successful run, unfinished runs, and runs still referenced by the
+        ``url_queue`` / ``quarantine_log`` foreign keys (prune those first).
+        ``change_history.run_id`` and ``dead_letter_queue.run_id`` are plain
+        text columns, not foreign keys, so they may outlive their run row.
+        """
+        now = _ensure_utc(now_utc, "now_utc")
+        cutoff = _iso(now - timedelta(days=days))
+        keep_cutoff = _iso(now - timedelta(days=baseline_days))
+        cursor = self.conn.execute(
+            "DELETE FROM runs WHERE finished_at_utc IS NOT NULL AND finished_at_utc < ? "
+            "AND NOT (status='success' AND finished_at_utc >= ?) "
+            "AND run_id NOT IN (SELECT run_id FROM runs WHERE status='success' "
+            "AND finished_at_utc IS NOT NULL ORDER BY finished_at_utc DESC LIMIT 1) "
+            "AND NOT EXISTS (SELECT 1 FROM url_queue q WHERE q.run_id = runs.run_id) "
+            "AND NOT EXISTS (SELECT 1 FROM quarantine_log l WHERE l.run_id = runs.run_id)",
+            (cutoff, keep_cutoff),
         )
         return int(cursor.rowcount or 0)
 
