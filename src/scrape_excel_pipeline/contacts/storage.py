@@ -27,6 +27,7 @@ from scrape_excel_pipeline.storage.sqlite_ops import (
     apply_migrations,
     read_run_lease,
     release_run_lease,
+    renew_run_lease,
     sql_migration,
 )
 
@@ -384,6 +385,10 @@ class _ContactStoreBase(ABC):
         owner: str | None = None,
     ) -> dict[str, str]:
         """Take the one-run-per-store lease; raises ``RunLockedError`` if held."""
+
+    @abstractmethod
+    def renew_run_lock(self, run_id: str, *, now_utc: datetime, ttl_hours: float) -> datetime:
+        """Heartbeat: extend the lease; raises ``RunLockedError`` once it is lost."""
 
     @abstractmethod
     def release_run_lock(self, run_id: str) -> bool:
@@ -1211,6 +1216,15 @@ class ContactStore(_ContactStoreBase):
             now=_ensure_utc(now_utc, "now_utc"),
             ttl=timedelta(hours=float(ttl_hours)),
             owner=owner,
+            db_label=f"Contacts store {self.db_path.name}",
+        )
+
+    def renew_run_lock(self, run_id: str, *, now_utc: datetime, ttl_hours: float) -> datetime:
+        return renew_run_lease(
+            self.conn,
+            run_id,
+            now=_ensure_utc(now_utc, "now_utc"),
+            ttl=timedelta(hours=float(ttl_hours)),
             db_label=f"Contacts store {self.db_path.name}",
         )
 

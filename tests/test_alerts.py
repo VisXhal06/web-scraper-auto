@@ -170,3 +170,36 @@ def test_build_alert_message_truncates_long_reason() -> None:
     assert len(message["reason"]) <= 500
     assert message["reason"].endswith("...")
     assert len(message["content"]) <= MAX_MESSAGE_CHARS
+
+
+def test_send_run_alert_idn_webhook_is_sent_ascii_and_pinned(monkeypatch) -> None:
+    def fake_getaddrinfo(host: str, port: int, type: int = 0) -> list[Any]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    session = FakeSession(204)
+    seen: list[list[str]] = []
+
+    def post(url: str, **kwargs: Any) -> FakeResponse:
+        resolve = getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE, [])
+        seen.append([entry.split(":", 1)[0] for entry in resolve])
+        return FakeSession.post(session, url, **kwargs)
+
+    session.post = post  # type: ignore[method-assign]
+    url = "https://stra\u00dfe.de/hooks/1?x=\u00e4"
+    assert send_run_alert(url, PAYLOAD, session_factory=lambda: session) is True
+    (sent,) = session.posts
+    assert sent["url"] == "https://strasse.de/hooks/1?x=\u00e4"
+    assert sent["url"].split("?")[0].isascii()
+    assert seen == [["strasse.de"]]
+
+
+def test_default_alert_session_ignores_environment_proxies(monkeypatch) -> None:
+    from scrape_excel_pipeline.alerts import _default_session
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    session = _default_session()
+    try:
+        assert session.trust_env is False
+    finally:
+        session.close()

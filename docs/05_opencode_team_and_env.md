@@ -206,11 +206,12 @@ authoritative automation surface.
 
 Before merging any change:
 
-1. `uv lock --check` passes.
-2. `uv run ruff check .` and `uv run ruff format --check .` pass.
-3. `uv run python -m mypy src tests` passes.
-4. `uv run python -m pytest --record-mode=none` passes offline.
-   `ci.yml` re-runs steps 2-4 on every PR.
+1. `uv run ruff check .` and `uv run ruff format --check .` pass.
+2. `uv run python -m mypy src tests` passes.
+3. `uv run python -m pytest --record-mode=none` passes offline.
+   `ci.yml` re-runs steps 1-3 on every PR.
+4. Optional (not a CI gate; CI installs with `uv sync --frozen`): after
+   changing dependencies in `pyproject.toml`, run `uv lock --check`.
 5. `@reviewer` reports no blocking findings on Excel safety, SSRF/robots
    compliance, data quality gates, or missing tests.
 6. Docs (`README.md`, `docs/01..10`) are updated when CLI flags, schema,

@@ -289,8 +289,11 @@ class BraveSearchClient:
     def _get_session(self) -> Any:
         if self._session is None:
             factory = self._session_factory
+            # trust_env=False: an ambient HTTP(S)_PROXY would bypass the DNS pin.
             self._session = (
-                factory() if factory else cffi_requests.Session(impersonate=self._impersonate)
+                factory()
+                if factory
+                else cffi_requests.Session(impersonate=self._impersonate, trust_env=False)
             )
         return self._session
 

@@ -23,6 +23,7 @@ from scrape_excel_pipeline.storage.sqlite_ops import (
     lease_is_live,
     read_run_lease,
     release_run_lease,
+    renew_run_lease,
     sql_migration,
 )
 
@@ -360,6 +361,16 @@ class StateDB:
             now=_ensure_utc(now_utc, "now_utc"),
             ttl=timedelta(hours=float(ttl_hours)),
             owner=owner,
+            db_label=f"Template database {self.db_path.name}",
+        )
+
+    def renew_run_lock(self, run_id: str, *, now_utc: datetime, ttl_hours: float) -> datetime:
+        """Heartbeat; raises ``RunLockedError`` when ``run_id`` no longer owns the lease."""
+        return renew_run_lease(
+            self.conn,
+            run_id,
+            now=_ensure_utc(now_utc, "now_utc"),
+            ttl=timedelta(hours=float(ttl_hours)),
             db_label=f"Template database {self.db_path.name}",
         )
 

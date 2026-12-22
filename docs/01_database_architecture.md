@@ -355,6 +355,14 @@ damaged DB never replaces the last good one.
 - A lease past `expires_at_utc` (TTL `run_lock_ttl_hours` /
   `RUN_LOCK_TTL_HOURS`, default 6) is taken over with a `run_lock_taken_over`
   warning log. This covers a process that was killed hard.
+- Heartbeat: the runner renews the lease (`expires_at_utc = now + TTL`) at the
+  top of every page-loop iteration and once more right before the Silver
+  writes. Renewal is one guarded `UPDATE` (`sqlite_ops.renew_run_lease`) that
+  only matches while this `run_id` still owns the lease, so a run longer than
+  the TTL is never taken over while it is alive. If the lease is gone or owned
+  by another run (taken over, or cleared with `db unlock --force`), renewal
+  raises `RunLockedError`: the run stops before writing Silver or Gold, is
+  marked `failed`, and leaves the other run's lease alone.
 - The lease is released in `finally` (success, `aborted_gate`, `dry_run`, or
   exception), and only if this run still owns it.
 
@@ -410,14 +418,26 @@ template DBs:
 - **Run lock.** `ContactsRunner` takes the lock before it writes the `runs` row
   and releases it in `finally`, with the same TTL (`run_lock_ttl_hours`). A
   second run on the same store fails with `RunLockedError` (CLI exit 1); different
-  niche stores never block each other.
+  niche stores never block each other. The runner renews the lock before each
+  company and right before the Silver writes (`renew_run_lock`, the same
+  heartbeat as section 11); a lost lock aborts the run with `RunLockedError`.
   - SQLite: the `meta.run_lock` lease, exactly as in section 11.
   - DuckDB: a lock file `NAME.duckdb.lock` next to the DB with the same JSON.
     DuckDB lets only one process open a file read-write, so a second process
     could never read a lease stored inside the DB; the file is created
     atomically and checked before the DB is written. If another process has the
     DuckDB file open, the open itself fails and is reported as
-    `RunLockedError` too.
+    `RunLockedError` too. Because the store is opened read-write before the
+    lock is taken, a successful open proves no other process holds it: a
+    live-looking lock file written by a different `host/pid` is a crash
+    leftover and is taken over with a `run_lock_stale_file_taken_over` warning.
+    A live lock file owned by this same process is still refused (a second
+    read-write connection inside one process succeeds). Renewal rewrites the
+    file atomically (temp file plus `os.replace`).
+  - The `find` pre-check (before any billed search) only reads the lock file
+    and does not open the store, so a live-looking file left by a crash still
+    blocks `find` until it expires; the message names `scrape-tool db unlock`.
+    `scrape-tool contacts` on that store takes it over as above.
 - **Retention** after a successful run (`apply_store_retention`), using the
   settings from section 6: dead letters, change history, quarantine, delisted
   contacts (and their history), delisted companies with no contacts left (and
@@ -429,8 +449,12 @@ template DBs:
   DuckDB it opens the file read-only, counts every expected table and checks
   `meta.schema_version` (DuckDB has no integrity or foreign-key check pragma).
 - **Prune.** `scrape-tool prune` without `-t` also prunes every contacts store
-  it finds; a store whose lock is live (or whose DuckDB file is open elsewhere)
-  is skipped with a message.
+  it finds. It holds that store's run lock (`prune-<ts>` run id) for the whole
+  retention and `VACUUM`/`CHECKPOINT`, so a run that starts mid-prune is
+  refused instead of colliding with it; a store whose lock is live (or whose
+  DuckDB file is open elsewhere) is skipped with a message. A SQLite file whose
+  name is also a template name (for example a template `contacts_x`) is that
+  template's DB and is never treated as a contacts store, as in `db list`.
 
 Current contacts schema versions: SQLite 1 (`baseline_schema`), DuckDB 1
 (`baseline_schema`). Add contacts migrations the same way as section 9, in

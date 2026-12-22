@@ -1130,3 +1130,51 @@ def test_cli_find_live_lock_exits_1(_cli_env: Path, monkeypatch: pytest.MonkeyPa
     assert f"scrape-tool db unlock --store {NICHE_STORE}" in result.output
     assert session.calls == []
     assert not (_cli_env / "discovery").exists()
+
+
+def test_brave_idn_endpoint_is_sent_ascii_and_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curl_cffi.const import CurlOpt
+
+    from scrape_excel_pipeline.discovery import search as search_module
+
+    monkeypatch.setattr(
+        search_module, "BRAVE_WEB_SEARCH_URL", "https://stra\u00dfe.de/res/v1/web/search"
+    )
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda h, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    session = FakeSession([FakeResponse(200, _payload("brave_page0.json"))])
+    seen: list[list[str]] = []
+    original_get = session.get
+
+    def get(url: str, **kwargs: Any) -> FakeResponse:
+        resolve = getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE, [])
+        seen.append([entry.split(":", 1)[0] for entry in resolve])
+        return original_get(url, **kwargs)
+
+    session.get = get  # type: ignore[method-assign]
+    client = BraveSearchClient(
+        FAKE_KEY,
+        session_factory=lambda: session,
+        sleep=lambda _s: None,
+        monotonic=lambda: 1000.0,
+        resolve_dns=True,
+    )
+    client.search_page("dentists in pune", 0)
+    assert session.calls[0]["url"] == "https://strasse.de/res/v1/web/search"
+    assert seen == [["strasse.de"]]
+
+
+def test_brave_default_session_ignores_environment_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    client = BraveSearchClient(FAKE_KEY)
+    try:
+        assert client._get_session().trust_env is False
+    finally:
+        client.close()

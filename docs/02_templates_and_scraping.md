@@ -196,13 +196,22 @@ connects only to the IPs the SSRF check just validated:
 - `send_pinned(session, method, url, target, ...)` sets libcurl
   `CURLOPT_RESOLVE` (`host:port:ip[,ip]`, IPv6 in brackets such as
   `host:443:[2001:db8::1]`) for that one request only. The URL, `Host` header,
-  TLS SNI, and certificate check still use the hostname.
+  TLS SNI, and certificate check still use the hostname. The URL sent to curl
+  always has its host rebuilt from the validated ASCII (punycode) host
+  (`PublicTarget.ascii_url`), so curl never does its own IDN conversion
+  (libidn2 can map a Unicode host differently from Python's `idna` codec) and
+  the URL, `Host` header, cookie domain and `CURLOPT_RESOLVE` key always match.
+  Path, query and fragment are unchanged.
 - Pinned paths: page fetches, each redirect hop, `robots.txt` and each robots
   redirect hop, run-failure alert webhooks, and the Brave Search client. Each
   request is validated and pinned again; a resolution is never reused across
   requests.
-- No pin is needed for IP-literal URLs. Requests made through an HTTP(S) proxy
-  are resolved by the proxy, so pinning does not apply there.
+- No pin is needed for IP-literal URLs.
+- Proxies: every curl_cffi `Session` is built with `trust_env=False`, so
+  `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` environment variables are
+  ignored. A proxy resolves the host itself and would bypass the pin.
+  `PROXY_URL` in `.env.example` is reserved and not wired into any request
+  path today; any future explicit proxy must be passed per session on purpose.
 
 ### `robots.txt` (RFC 9309) via `protego`
 

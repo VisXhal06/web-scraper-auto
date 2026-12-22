@@ -10,6 +10,8 @@ from typing import Any
 
 import duckdb
 import pytest
+import structlog
+import structlog.testing
 from typer.testing import CliRunner
 
 from scrape_excel_pipeline.cli import app
@@ -285,7 +287,9 @@ def test_runner_lock_conflict_on_same_niche_store_only(
     settings: Settings = make_settings(contacts_backend=backend)
     locked = _store_path(settings.data_dir, "contacts_alpha", backend)
     if backend == "duckdb":
-        acquire_lock_file(locked, "live-run", now=clock.now, ttl=timedelta(hours=6), owner="ci/1")
+        # Owned by this process: a live in-process run (a lock file from another
+        # process is a crash leftover and is taken over; see the takeover tests).
+        acquire_lock_file(locked, "live-run", now=clock.now, ttl=timedelta(hours=6))
     else:
         with ContactStore(locked) as holder:
             holder.acquire_run_lock("live-run", now_utc=clock.now, ttl_hours=6, owner="ci/1")
@@ -666,3 +670,150 @@ def test_contacts_cli_exits_1_when_store_locked(data_dir: Path) -> None:
     )
     assert result.exit_code == 1
     assert "locked by run 'held'" in result.output
+
+
+# ---------------------------------------------------- lease heartbeat / takeover
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_store_renew_lock_extends_expiry_and_detects_loss(tmp_path: Path, backend: str) -> None:
+    with _open(backend, _store_path(tmp_path, "contacts", backend)) as store:
+        store.acquire_run_lock("run-a", now_utc=NOW, ttl_hours=1)
+        later = NOW + timedelta(minutes=50)
+        expires = store.renew_run_lock("run-a", now_utc=later, ttl_hours=1)
+        assert expires == later + timedelta(hours=1)
+        lease = store.read_run_lock() or {}
+        assert lease["run_id"] == "run-a"
+        assert lease["expires_at_utc"] == expires.isoformat(timespec="microseconds")
+        with pytest.raises(RunLockedError, match="lost its run lock"):
+            store.renew_run_lock("run-b", now_utc=later, ttl_hours=1)
+        assert store.release_run_lock("run-a") is True
+        with pytest.raises(RunLockedError, match="released"):
+            store.renew_run_lock("run-a", now_utc=later, ttl_hours=1)
+
+
+def test_duckdb_store_takes_over_lock_file_left_by_crashed_process(tmp_path: Path) -> None:
+    path = _store_path(tmp_path, "contacts", "duckdb")
+    live_now = datetime.now(UTC)
+    acquire_lock_file(
+        path, "crashed-run", now=live_now, ttl=timedelta(hours=6), owner="otherhost/4242"
+    )
+    with structlog.testing.capture_logs() as logs, DuckDBContactStore(path) as store:
+        store.acquire_run_lock("new-run", now_utc=live_now, ttl_hours=6)
+        assert (store.read_run_lock() or {}).get("run_id") == "new-run"
+        assert store.release_run_lock("new-run") is True
+    events = [entry for entry in logs if entry["event"] == "run_lock_stale_file_taken_over"]
+    assert len(events) == 1
+    assert events[0]["previous_run_id"] == "crashed-run"
+    assert events[0]["log_level"] == "warning"
+
+
+def test_duckdb_store_refuses_live_lock_file_of_this_process(tmp_path: Path) -> None:
+    path = _store_path(tmp_path, "contacts", "duckdb")
+    with DuckDBContactStore(path) as holder:
+        holder.acquire_run_lock("in-process-run", now_utc=NOW, ttl_hours=6)
+        # A second read-write connection inside one process succeeds, so the
+        # lease (owned by this process) must still be honoured.
+        with (
+            DuckDBContactStore(path) as second,
+            pytest.raises(RunLockedError, match="in-process-run"),
+        ):
+            second.acquire_run_lock("other", now_utc=NOW, ttl_hours=6)
+        assert (holder.read_run_lock() or {}).get("run_id") == "in-process-run"
+
+
+def test_runner_takes_over_stale_duckdb_lock_file(make_settings: Any, clock: Any) -> None:
+    settings: Settings = make_settings(contacts_backend="duckdb")
+    path = _store_path(settings.data_dir, "contacts", "duckdb")
+    acquire_lock_file(path, "crashed", now=clock.now, ttl=timedelta(hours=6), owner="ci/99")
+    summary = _runner_run(settings, clock, "after-crash")
+    assert summary.status == "success"
+    assert read_lock_file(path) is None
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "duckdb"])
+def test_contacts_runner_aborts_when_lease_is_lost(
+    make_settings: Any, clock: Any, backend: str
+) -> None:
+    settings: Settings = make_settings(contacts_backend=backend)
+    path = _store_path(settings.data_dir, "contacts", backend)
+
+    class Stealing(FixtureFetcher):
+        def fetch(self, url: str) -> Any:
+            stolen = {
+                "run_id": "thief",
+                "owner": "ci/7",
+                "acquired_at_utc": clock.now.isoformat(),
+                "expires_at_utc": (clock.now + timedelta(hours=6)).isoformat(),
+            }
+            if backend == "duckdb":
+                lock_path_for(path).write_text(json.dumps(stolen), encoding="utf-8")
+            else:
+                conn = sqlite3.connect(str(path), isolation_level=None)
+                try:
+                    conn.execute(
+                        "UPDATE meta SET value=? WHERE key='run_lock'", (json.dumps(stolen),)
+                    )
+                finally:
+                    conn.close()
+            return super().fetch(url)
+
+    runner = ContactsRunner(
+        settings, fetcher=Stealing(load_fixture_manifest(FIXTURES), now_fn=clock), now_fn=clock
+    )
+    with pytest.raises(RunLockedError, match="lost its run lock"):
+        runner.run(ContactsRunOptions(catalog_path=CATALOG, formats=["csv"], run_id="victim"))
+    with _open(backend, path) as store:
+        assert (store.read_run_lock() or {}).get("run_id") == "thief"  # not released
+        assert (store.fetch_run("victim") or {}).get("status") == "failed"
+        assert store.fetch_contacts(active_only=False) == []  # no Silver writes
+
+
+def test_prune_holds_store_lease_during_retention(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scrape_excel_pipeline import cli as cli_module
+
+    _seed_store(data_dir, "contacts", "sqlite")
+    seen: list[dict[str, str] | None] = []
+    original = cli_module.apply_store_retention
+
+    def spy(store: Any, settings: Any, now: datetime) -> dict[str, Any]:
+        seen.append(store.read_run_lock())
+        # A run starting mid-prune is refused instead of colliding with VACUUM.
+        with (
+            ContactStore(data_dir / "silver" / "contacts.db") as other,
+            pytest.raises(RunLockedError),
+        ):
+            other.acquire_run_lock("racing-run", now_utc=now, ttl_hours=6)
+        return original(store, settings, now)
+
+    monkeypatch.setattr(cli_module, "apply_store_retention", spy)
+    result = cli.invoke(app, ["prune"])
+    assert result.exit_code == 0, result.output
+    assert len(seen) == 1 and (seen[0] or {}).get("run_id", "").startswith("prune-")
+    with ContactStore(data_dir / "silver" / "contacts.db") as store:
+        assert store.read_run_lock() is None  # released after prune
+
+
+def test_contacts_store_targets_skip_template_named_like_a_store(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    templates = tmp_path / "templates"
+    (templates / "contacts_x").mkdir(parents=True)
+    (templates / "contacts_x" / "template.yaml").write_text("name: contacts_x\n", "utf-8")
+    monkeypatch.setenv("TEMPLATES_DIR", str(templates))
+    template_db = data_dir / "silver" / "contacts_x.db"
+    with StateDB(template_db):
+        pass
+    _seed_store(data_dir, "contacts_y", "sqlite")
+
+    result = cli.invoke(app, ["prune"])
+    assert result.exit_code == 0, result.output
+    assert "contacts_x: bronze=" in result.output  # pruned as a template
+    assert "contacts_x [sqlite]" not in result.output  # never opened as a contacts store
+    assert "contacts_y [sqlite]:" in result.output
+    conn = sqlite3.connect(str(template_db))
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+    finally:
+        conn.close()
+    assert "clean_items" in tables and "contacts" not in tables

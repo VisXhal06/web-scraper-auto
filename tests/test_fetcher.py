@@ -911,3 +911,129 @@ def test_fixture_fetcher_normalizes_naive_clock(tmp_path: Path) -> None:
     fetcher = OfflineFixtureFetcher({"https://example.com": path}, now_fn=lambda: naive)
     result = fetcher.fetch("https://example.com")
     assert result.fetched_at_utc == datetime(2026, 12, 18, 9, 30, tzinfo=UTC)
+
+
+# ------------------------------------------------------------- IDN + pinning
+IDN_HOST = "stra\u00dfe.de"  # Python's idna codec (IDNA2003) maps this to strasse.de
+IDN_ASCII = "strasse.de"
+LIBIDN2_ASCII = "xn--strae-oqa.de"  # what libcurl/libidn2 (IDNA2008) would compute
+
+
+class PinCheckingSession(FakeSession):
+    """Fake curl that records the URL it got and whether its host matched a RESOLVE key."""
+
+    def __init__(self, routes: dict[str, Any]) -> None:
+        super().__init__(routes)
+        self.sent: list[tuple[str, list[str]]] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        self._record(url)
+        return super().get(url, **kwargs)
+
+    def _record(self, url: str) -> None:
+        resolve = list((getattr(self, "curl_options", None) or {}).get(CurlOpt.RESOLVE, []))
+        self.sent.append((url, [entry.split(":", 1)[0] for entry in resolve]))
+
+
+def _public_dns(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    lookups: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: int, type: int = 0) -> list[Any]:
+        lookups.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (PUBLIC_IP, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    return lookups
+
+
+def _assert_ascii_and_pinned(sent: list[tuple[str, list[str]]]) -> None:
+    assert sent
+    for url, resolve_hosts in sent:
+        assert url.isascii(), url
+        host = urlsplit(url).hostname
+        assert host in resolve_hosts, (url, resolve_hosts)
+        assert LIBIDN2_ASCII not in url
+
+
+def test_ascii_url_keeps_path_query_fragment_port_and_trailing_dot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _public_dns(monkeypatch)
+    url = f"https://{IDN_HOST}:8443/a%20b/\u00fc?q=stra\u00dfe&x=1#frag"
+    target = resolve_public_http_url(url)
+    assert target.ascii_url(url) == (
+        f"https://{IDN_ASCII}:8443/a%20b/\u00fc?q=stra\u00dfe&x=1#frag"
+    )
+    dotted = f"https://{IDN_HOST}./p"
+    assert resolve_public_http_url(dotted).ascii_url(dotted) == f"https://{IDN_ASCII}./p"
+
+
+def test_send_pinned_sends_ascii_host_matching_resolve_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookups = _public_dns(monkeypatch)
+    url = f"https://{IDN_HOST}/page?x=1"
+    target = resolve_public_http_url(url)
+    session = PinCheckingSession({f"https://{IDN_ASCII}/page?x=1": FakeResponse(200, "ok")})
+    assert send_pinned(session, "get", url, target).status_code == 200
+    assert session.sent == [(f"https://{IDN_ASCII}/page?x=1", [IDN_ASCII])]
+    assert lookups == [IDN_ASCII]
+
+
+def test_fetch_idn_page_and_robots_use_ascii_pinned_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _public_dns(monkeypatch)
+    session = PinCheckingSession(
+        {
+            f"https://{IDN_ASCII}/robots.txt": FakeResponse(200, ROBOTS_ALLOW),
+            f"https://{IDN_ASCII}/page": FakeResponse(200, "ok"),
+        }
+    )
+    result = _dns_fetcher(session).fetch(f"https://{IDN_HOST}/page")
+    assert result.body == "ok"
+    assert [url for url, _ in session.sent] == [
+        f"https://{IDN_ASCII}/robots.txt",
+        f"https://{IDN_ASCII}/page",
+    ]
+    _assert_ascii_and_pinned(session.sent)
+
+
+def test_fetch_redirect_hop_to_idn_host_is_sent_ascii(monkeypatch: pytest.MonkeyPatch) -> None:
+    _public_dns(monkeypatch)
+    session = PinCheckingSession(
+        {
+            ROBOTS_URL: FakeResponse(200, ROBOTS_ALLOW),
+            PAGE_URL: FakeResponse(301, "", {"Location": f"https://{IDN_HOST}/final?q=1"}),
+            f"https://{IDN_ASCII}/robots.txt": FakeResponse(200, ROBOTS_ALLOW),
+            f"https://{IDN_ASCII}/final?q=1": FakeResponse(200, "landed"),
+        }
+    )
+    assert _dns_fetcher(session).fetch(PAGE_URL).body == "landed"
+    assert session.sent[-1][0] == f"https://{IDN_ASCII}/final?q=1"
+    _assert_ascii_and_pinned(session.sent)
+
+
+def test_robots_redirect_hop_to_idn_host_is_sent_ascii(monkeypatch: pytest.MonkeyPatch) -> None:
+    _public_dns(monkeypatch)
+    session = PinCheckingSession(
+        {
+            ROBOTS_URL: FakeResponse(301, "", {"Location": f"https://{IDN_HOST}/robots.txt"}),
+            f"https://{IDN_ASCII}/robots.txt": FakeResponse(200, ROBOTS_DISALLOW_PRIVATE),
+            PAGE_URL: FakeResponse(200, "ok"),
+        }
+    )
+    assert _dns_fetcher(session).fetch(PAGE_URL).body == "ok"
+    assert session.sent[1][0] == f"https://{IDN_ASCII}/robots.txt"
+    _assert_ascii_and_pinned(session.sent)
+
+
+def test_default_session_ignores_environment_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An ambient proxy would resolve the host itself and bypass the RESOLVE pin.
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    fetcher = PoliteFetcher()
+    try:
+        assert fetcher._session.trust_env is False
+    finally:
+        fetcher.close()

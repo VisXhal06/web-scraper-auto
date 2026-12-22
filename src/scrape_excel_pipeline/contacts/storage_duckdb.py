@@ -356,8 +356,17 @@ def acquire_lock_file(
     now: datetime,
     ttl: timedelta,
     owner: str | None = None,
+    take_over_other_process: bool = False,
 ) -> dict[str, str]:
-    """Create the lock file; raise ``RunLockedError`` while another run holds it live."""
+    """Create the lock file; raise ``RunLockedError`` while another run holds it live.
+
+    ``take_over_other_process=True`` is only for a caller that already holds the
+    store's read-write DuckDB connection: DuckDB lets one process at a time open
+    a file read-write, so a live-looking lease written by a *different* process
+    is left over from a crash and is taken over with a warning. A live lease
+    owned by this process is still refused, because a second read-write
+    connection inside one process succeeds and may belong to a running run.
+    """
     path = lock_path_for(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     now_utc = _ensure_utc(now, "now")
@@ -377,7 +386,20 @@ def acquire_lock_file(
         if current.get("run_id") == run_id:
             path.write_text(payload, encoding="utf-8")
             return lease
-        if lease_is_live(current, now_utc):
+        live = lease_is_live(current, now_utc)
+        if live and take_over_other_process and current.get("owner") != default_lock_owner():
+            logger.warning(
+                "run_lock_stale_file_taken_over",
+                db=str(db_path),
+                reason="read-write DuckDB open succeeded, so no other process holds the store",
+                previous_run_id=current.get("run_id"),
+                previous_owner=current.get("owner"),
+                previous_expires_at_utc=current.get("expires_at_utc"),
+                run_id=run_id,
+            )
+            path.unlink(missing_ok=True)
+            continue
+        if live:
             raise RunLockedError(
                 f"Contacts store {Path(db_path).name} is locked by run "
                 f"{current.get('run_id')!r} ({current.get('owner', 'unknown owner')}) until "
@@ -395,6 +417,35 @@ def acquire_lock_file(
     raise RunLockedError(
         f"Contacts store {Path(db_path).name}: another run took the lock at the same time; retry."
     )
+
+
+def renew_lock_file(db_path: Path | str, run_id: str, *, now: datetime, ttl: timedelta) -> datetime:
+    """Heartbeat: rewrite the lock file's expiry while ``run_id`` still owns it.
+
+    Raises ``RunLockedError`` when the file is gone or names another run (for
+    example after ``db unlock --force``). The rewrite is atomic (temp file plus
+    ``os.replace``); a failed rewrite only logs a warning, since the run still
+    holds DuckDB's own file lock.
+    """
+    current = read_lock_file(db_path)
+    if not current or current.get("run_id") != run_id:
+        holder = (current or {}).get("run_id")
+        raise RunLockedError(
+            f"Contacts store {Path(db_path).name}: run {run_id!r} lost its run lock "
+            f"(now {'held by run ' + repr(holder) if holder else 'released'}); "
+            "aborting so two runs never write at once."
+        )
+    expires = _ensure_utc(now, "now") + ttl
+    lease = {**current, "expires_at_utc": expires.isoformat(timespec="microseconds")}
+    path = lock_path_for(db_path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("run_lock_renew_write_failed", db=str(db_path), error=str(exc))
+        tmp.unlink(missing_ok=True)
+    return expires
 
 
 def release_lock_file(db_path: Path | str, run_id: str) -> bool:
@@ -523,6 +574,14 @@ class DuckDBContactStore(_ContactStoreBase):
             now=now_utc,
             ttl=timedelta(hours=float(ttl_hours)),
             owner=owner,
+            # self.conn is open read-write, which proves no other process holds
+            # the store; a foreign live-looking lock file is a crash leftover.
+            take_over_other_process=True,
+        )
+
+    def renew_run_lock(self, run_id: str, *, now_utc: datetime, ttl_hours: float) -> datetime:
+        return renew_lock_file(
+            self.db_path, run_id, now=now_utc, ttl=timedelta(hours=float(ttl_hours))
         )
 
     def release_run_lock(self, run_id: str) -> bool:
@@ -590,4 +649,5 @@ __all__ = [
     "lock_path_for",
     "read_lock_file",
     "release_lock_file",
+    "renew_lock_file",
 ]

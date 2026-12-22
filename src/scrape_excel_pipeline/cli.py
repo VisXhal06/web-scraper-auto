@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -486,7 +487,8 @@ def prune_cmd(
 
     History/quarantine/delisted/runs use the configured retention settings. Without
     -t, every contacts store (contacts, contacts_<slug>; SQLite and DuckDB) is
-    pruned too; a store with a live run lock is skipped.
+    pruned too while holding that store's run lock, so a run cannot start
+    mid-prune (VACUUM); a store whose lock is held by a live run is skipped.
     """
     settings = _load_settings()
     now = datetime.now(UTC)
@@ -520,18 +522,21 @@ def prune_cmd(
     if template is not None:
         return
     failed = False
+    prune_run_id = f"prune-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
     for target in _contacts_store_targets(settings):
         label = f"{target.name} [{target.backend}]"
         try:
             store = _open_contacts_store(target, settings)
             try:
-                lease = store.read_run_lock()
-                if lease_is_live(lease, now):
-                    typer.echo(
-                        f"{label}: skipped (run {(lease or {}).get('run_id')!r} holds the lock)"
-                    )
-                    continue
-                counts = apply_store_retention(store, settings, now)
+                # Hold the store's run lease for the whole prune: a contacts/find
+                # run starting now is refused instead of colliding with VACUUM.
+                store.acquire_run_lock(
+                    prune_run_id, now_utc=now, ttl_hours=settings.run_lock_ttl_hours
+                )
+                try:
+                    counts = apply_store_retention(store, settings, now)
+                finally:
+                    store.release_run_lock(prune_run_id)
             finally:
                 store.close()
         except RunLockedError as exc:
@@ -660,7 +665,12 @@ def _resolve_target(
 
 
 def _contacts_store_targets(settings: Settings) -> list[_DbTarget]:
-    """Every contacts/niche store file under SQLITE_DIR and DUCKDB_DIR."""
+    """Every contacts/niche store file under SQLITE_DIR and DUCKDB_DIR.
+
+    A SQLite file whose stem is a template name (for example a template called
+    ``contacts_x``) is that template's DB, not a contacts store, as in ``db list``.
+    """
+    templates = set(list_templates(settings.templates_dir))
     found: list[_DbTarget] = []
     for backend, folder, suffix in (
         ("sqlite", settings.sqlite_dir, ".db"),
@@ -669,6 +679,8 @@ def _contacts_store_targets(settings: Settings) -> list[_DbTarget]:
         if not folder.is_dir():
             continue
         for path in sorted(folder.glob(f"*{suffix}")):
+            if backend == "sqlite" and path.stem in templates:
+                continue
             kind = _store_kind(path.stem)
             if kind is not None and path.is_file():
                 found.append(_DbTarget(kind, path.stem, path, backend))

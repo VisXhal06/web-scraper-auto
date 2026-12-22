@@ -136,6 +136,23 @@ class PublicTarget:
         hosts = [self.host, f"{self.host}."] if self.trailing_dot else [self.host]
         return [f"{host}:{self.port}:{joined}" for host in hosts]
 
+    def ascii_url(self, url: str) -> str:
+        """``url`` with its netloc rebuilt from the validated ASCII (punycode) host.
+
+        libcurl would otherwise convert an IDN host itself (libidn2 / IDNA2008 on
+        Linux), which can differ from the IDNA2003 ``host`` checked here (for
+        example ``strasse`` vs ``xn--strae-oqa`` for ``stra\\u00dfe``). The
+        ``CURLOPT_RESOLVE`` entry would then miss and curl would resolve a name that
+        was never validated. Path, query, and fragment are kept as-is; the URL
+        never carries userinfo because the SSRF guard rejects credentials.
+        """
+        parts = urlsplit(url)
+        netloc = self.netloc
+        if self.trailing_dot:
+            # Keep the caller's trailing dot; resolve_entries() pins both spellings.
+            netloc = netloc.replace(self.host, f"{self.host}.", 1)
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
 
 def resolve_public_http_url(url: str, *, resolve_dns: bool = True) -> PublicTarget:
     """SSRF guard that also returns the validated public IPs to pin the connection to."""
@@ -226,8 +243,13 @@ def send_pinned(session: Any, method: str, url: str, target: PublicTarget, **kwa
     The sync ``Session.request`` in curl_cffi 0.17 has no per-request
     ``curl_options`` argument, but it re-applies ``session.curl_options`` on every
     request, so the pin is set there for exactly this call and then restored.
+    The URL handed to curl always carries the ASCII host from ``target`` (see
+    :meth:`PublicTarget.ascii_url`), so curl never performs its own IDN
+    conversion and the ``Host`` header, SNI, cookie domain, and
+    ``CURLOPT_RESOLVE`` key all use the same validated name.
     """
     send = getattr(session, method)
+    url = target.ascii_url(url)
     entries = target.resolve_entries()
     if not entries:
         return send(url, **kwargs)
@@ -329,7 +351,9 @@ class PoliteFetcher:
         self._owns_session = session is None
         self._session: Any
         if session is None:
-            self._session = cffi_requests.Session(impersonate=impersonate)
+            # trust_env=False: an ambient HTTP(S)_PROXY would resolve hosts itself and
+            # bypass the CURLOPT_RESOLVE pin, so environment proxies are never used.
+            self._session = cffi_requests.Session(impersonate=impersonate, trust_env=False)
         else:
             self._session = session
         self._sleep = sleep

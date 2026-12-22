@@ -38,7 +38,8 @@ ALERT_FIELDS: tuple[str, ...] = (
 
 
 def _default_session() -> Any:
-    return cffi_requests.Session(impersonate="chrome")
+    # trust_env=False: an ambient HTTP(S)_PROXY would bypass the DNS pin.
+    return cffi_requests.Session(impersonate="chrome", trust_env=False)
 
 
 def build_alert_message(payload: Mapping[str, Any]) -> dict[str, Any]:

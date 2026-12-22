@@ -227,7 +227,6 @@ See [docs/05_opencode_team_and_env.md](docs/05_opencode_team_and_env.md).
 Run after every code change (and before any PR):
 
 ```powershell
-uv lock --check
 uv run ruff check .
 uv run ruff format --check .
 uv run python -m mypy src tests

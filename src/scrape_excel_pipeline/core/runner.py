@@ -306,7 +306,15 @@ class PipelineRunner:
             source_capped: set[str] = set()
             raw_records: list[dict[str, Any]] = []
 
+            def _heartbeat() -> None:
+                # Renew the lease so a run longer than RUN_LOCK_TTL_HOURS is never
+                # taken over mid-run; RunLockedError here means it was lost: abort.
+                db.renew_run_lock(
+                    run_id, now_utc=self._now(), ttl_hours=self.settings.run_lock_ttl_hours
+                )
+
             while True:
+                _heartbeat()
                 queued = frontier.next_pending()
                 if queued is None:
                     break
@@ -493,6 +501,7 @@ class PipelineRunner:
                 summary.gate_reason = f"Dry run: {gate_reason}"
                 return summary
 
+            _heartbeat()  # last ownership check before any Silver write
             for record in validated_df.to_dicts():
                 observed = record.get("fetched_at_utc") or self._now()
                 if not isinstance(observed, datetime):

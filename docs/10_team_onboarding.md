@@ -109,15 +109,20 @@ Tick each box in order.
   Never commit `.env`. Never paste a key into chat, an issue, a PR, a log, or
   an AI prompt. `opencode.jsonc` already stops OpenCode from reading `.env`.
 
-- [ ] **Run the gates.** All must pass on a clean checkout. Tests are offline.
+- [ ] **Run the gates.** These are the four gates from [AGENTS.md](../AGENTS.md),
+  the same ones CI runs on every PR. All must pass on a clean checkout. Tests are
+  offline.
 
   ```powershell
-  uv lock --check
   uv run ruff check .
   uv run ruff format --check .
   uv run python -m mypy src tests
   uv run python -m pytest --record-mode=none
   ```
+
+  Optional extra (not a gate; CI does not run it, it installs with
+  `uv sync --frozen`): after changing `pyproject.toml` dependencies, run
+  `uv lock --check` to confirm `uv.lock` is up to date.
 
 - [ ] **Smoke-test the CLI.**
 
@@ -152,7 +157,7 @@ git checkout development
 git pull origin development
 git checkout -b feat/<short-name>
 
-# 2. Work, then run the five gates from section 2
+# 2. Work, then run the four gates from section 2
 
 # 3. Review what you are about to commit (no data/, .env, *.csv, *.xlsx, *.db)
 git status
@@ -376,7 +381,7 @@ The example name used below is `real_estate`, with a placeholder site
 
 7. Open the Gold workbook and inspect all five tabs. Then do one small live run
    with `--max-pages 1`.
-8. Run the five gates, update the docs (README template table,
+8. Run the four gates, update the docs (README template table,
    [02](02_templates_and_scraping.md)), commit, push, run `@reviewer`, and open
    a PR into `development`.
 
@@ -408,7 +413,7 @@ Symptoms of a broken site:
 
 4. Fix the adapter (or `contacts\extract.py` for contacts) until it passes.
    Prefer JSON-LD or script JSON over brittle CSS/XPath.
-5. Re-run the offline run for that template, then all five gates. Then do one
+5. Re-run the offline run for that template, then all four gates. Then do one
    small live run (`--max-pages 1`).
 6. Open a PR with the fixture, test and fix together.
 

@@ -562,8 +562,16 @@ class ContactsRunner:
             run_created = True
             bronze = BronzeArchive(self.settings.bronze_dir, TEMPLATE_NAME)
 
+            def _heartbeat() -> None:
+                # Renew the lease so a run longer than RUN_LOCK_TTL_HOURS is never
+                # taken over mid-run; RunLockedError here means it was lost: abort.
+                store.renew_run_lock(
+                    run_id, now_utc=self._now(), ttl_hours=self.settings.run_lock_ttl_hours
+                )
+
             crawls: list[_CompanyCrawl] = []
             for target in catalog.targets:
+                _heartbeat()
                 crawls.append(
                     self._crawl_company(
                         fetcher,
@@ -635,6 +643,7 @@ class ContactsRunner:
                 _finish("dry_run")
                 return summary
 
+            _heartbeat()  # last ownership check before any Silver write
             observed = self._now()
             applied = store.apply_run_results(run_id, observed, company_rows, contact_rows)
             summary.rows_new = applied["rows_new"]

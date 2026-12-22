@@ -48,7 +48,10 @@ Pipeline (`src/scrape_excel_pipeline/contacts/runner.py`):
     successful run.
 
 The whole run holds the store's run lock (taken before the `runs` row is written,
-released in `finally`), so two runs never write the same store at once.
+renewed before each company and before the Silver writes, released in
+`finally`), so two runs never write the same store at once. A run longer than
+`RUN_LOCK_TTL_HOURS` keeps its lock; if the lock is lost anyway (for example
+`db unlock --force`), the run aborts with `RunLockedError` before writing Silver.
 
 Runtime cost is zero: deterministic Python only, no LLM calls.
 
@@ -198,8 +201,11 @@ DuckDB backend notes and limitations:
   no writer to be active; a plain file copy of an open DuckDB file fails on Windows.
 - **Run lock.** DuckDB stores use a lock file `<name>.duckdb.lock` next to the DB
   instead of the `meta` lease, because a second process cannot open the DuckDB
-  file at all while a run has it open. `scrape-tool db unlock --store <name>`
-  shows and clears it (see below).
+  file at all while a run has it open. Once a run (or `prune`) has the store
+  open read-write, a live-looking lock file from another `host/pid` can only be
+  a crash leftover, so it is taken over with a `run_lock_stale_file_taken_over`
+  warning instead of blocking for up to 6 hours. `scrape-tool db unlock --store
+  <name>` shows and clears it (see below).
 - **Analytics.** Read-only inspection can run while no writer is active:
   `duckdb.connect('data/duckdb/contacts.duckdb', read_only=True)`. SQLite
   contact Silver DBs can also be attached read-only in DuckDB.
@@ -224,10 +230,15 @@ uv run scrape-tool db unlock --store contacts_it-companies --force
 
 - Add `--backend sqlite|duckdb` only when both `NAME.db` and `NAME.duckdb` exist.
 - A run that finds the store locked exits 1 with the holder's run id, owner
-  (`host/pid`) and expiry, and writes nothing. A lock left by a killed process
-  expires after `RUN_LOCK_TTL_HOURS` (default 6). `db unlock` clears an expired
-  lock at once; a live lock only with `--force`, which you should use only when
-  the owner process is gone.
+  (`host/pid`) and expiry, and writes nothing. A SQLite lock left by a killed
+  process expires after `RUN_LOCK_TTL_HOURS` (default 6); a DuckDB lock file
+  left by a killed process is taken over by the next `contacts` run or `prune`.
+  `db unlock` clears an expired lock at once; a live lock only with `--force`,
+  which you should use only when the owner process is gone.
+- Runs renew their lock as they go (heartbeat), so a long run is never taken
+  over while alive.
+- `scrape-tool prune` holds each store's lock while it prunes and vacuums; a
+  store locked by a live run is skipped.
 
 ## CLI
 
@@ -417,7 +428,10 @@ The exit code is 0 on `success` or `dry_run`. It is 1 in these cases:
 - another run holds the niche store's run lock. A real (non-dry) run checks this
   before any search request, so no billed request is spent and no catalog or
   Bronze is written. The message names `scrape-tool db unlock --store <name>`.
-  An expired lock does not block.
+  An expired lock does not block. This pre-check only reads the lock file, so a
+  DuckDB lock file left by a crash still blocks `find` until it expires or is
+  cleared with `db unlock` (opening the store read-write just to check would
+  race with a starting run).
 - a search API error occurs
 - any other error occurs
 

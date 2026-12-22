@@ -403,6 +403,39 @@ def acquire_run_lease(
     return lease
 
 
+def renew_run_lease(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    now: datetime,
+    ttl: timedelta,
+    db_label: str = "database",
+    key: str = RUN_LOCK_KEY,
+) -> datetime:
+    """Heartbeat: push the lease expiry to ``now + ttl`` only while ``run_id`` owns it.
+
+    One guarded ``UPDATE`` (cheap enough to call once per page or company). When
+    the lease is gone or owned by another run (taken over after expiry, or cleared
+    with ``db unlock --force``) raises :class:`RunLockedError` so the caller aborts
+    before writing anything else. Returns the new expiry.
+    """
+    expires = _utc(now) + ttl
+    cursor = conn.execute(
+        "UPDATE meta SET value = json_set(value, '$.expires_at_utc', ?) "
+        "WHERE key = ? AND json_valid(value) AND json_extract(value, '$.run_id') = ?",
+        (expires.isoformat(timespec="microseconds"), key, run_id),
+    )
+    if cursor.rowcount != 1:
+        current = _read_lease(conn, key)
+        holder = (current or {}).get("run_id")
+        raise RunLockedError(
+            f"{db_label}: run {run_id!r} lost its run lock "
+            f"(now {'held by run ' + repr(holder) if holder else 'released'}); "
+            "aborting so two runs never write at once."
+        )
+    return expires
+
+
 def release_run_lease(conn: sqlite3.Connection, run_id: str, *, key: str = RUN_LOCK_KEY) -> bool:
     """Delete the lease only if ``run_id`` still owns it; returns True when released."""
     conn.execute("BEGIN IMMEDIATE")
@@ -443,5 +476,6 @@ __all__ = [
     "prune_backups",
     "read_run_lease",
     "release_run_lease",
+    "renew_run_lease",
     "sql_migration",
 ]

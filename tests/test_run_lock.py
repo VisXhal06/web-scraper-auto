@@ -13,7 +13,7 @@ import pytest
 from scrape_excel_pipeline.config import Settings
 from scrape_excel_pipeline.core.runner import PipelineRunner, RunOptions
 from scrape_excel_pipeline.models import utcnow
-from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError
+from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError, read_run_lease
 from scrape_excel_pipeline.storage.state_db import StateDB
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -143,3 +143,90 @@ def test_default_open_skips_recovery_while_lock_is_live(tmp_path: Path) -> None:
     with StateDB(db_path) as after:
         row = after.conn.execute("SELECT status FROM url_queue").fetchone()
         assert row[0] == "pending"
+
+
+# ------------------------------------------------------------ lease heartbeat
+def test_renew_extends_expiry_only_for_owner(tmp_path: Path, clock: Any) -> None:
+    with StateDB(tmp_path / "silver" / "demo.db") as db:
+        db.acquire_run_lock("run-a", now_utc=clock.now, ttl_hours=1)
+        later = clock.now + timedelta(minutes=50)
+        expires = db.renew_run_lock("run-a", now_utc=later, ttl_hours=1)
+        assert expires == later + timedelta(hours=1)
+        lease = json.loads(
+            db.conn.execute("SELECT value FROM meta WHERE key='run_lock'").fetchone()[0]
+        )
+        assert lease["run_id"] == "run-a"
+        assert lease["expires_at_utc"] == expires.isoformat(timespec="microseconds")
+        # Past the original expiry the renewed lease is still live, so it is refused.
+        with pytest.raises(RunLockedError, match="run-a"):
+            db.acquire_run_lock("run-b", now_utc=clock.now + timedelta(minutes=90), ttl_hours=1)
+        with pytest.raises(RunLockedError, match="lost its run lock"):
+            db.renew_run_lock("run-b", now_utc=later, ttl_hours=1)
+        db.release_run_lock("run-a")
+        with pytest.raises(RunLockedError, match="released"):
+            db.renew_run_lock("run-a", now_utc=later, ttl_hours=1)
+
+
+class _ClockedFetcher:
+    """Offline books fetcher that advances the clock and runs a hook on every fetch."""
+
+    def __init__(self, clock: Any, hook: Any, hours_per_fetch: float) -> None:
+        from scrape_excel_pipeline.core.fetcher import FixtureFetcher, load_fixture_manifest
+
+        self._inner = FixtureFetcher(load_fixture_manifest(FIXTURES / "books"), now_fn=clock)
+        self._clock = clock
+        self._hook = hook
+        self._hours = hours_per_fetch
+
+    def fetch(self, url: str) -> Any:
+        self._clock.advance(hours=self._hours)
+        self._hook()
+        return self._inner.fetch(url)
+
+    def close(self) -> None:
+        return None
+
+
+def test_heartbeat_keeps_long_run_from_being_taken_over(make_settings: Any, clock: Any) -> None:
+    settings: Settings = make_settings(run_lock_ttl_hours=6.0)
+    db_path = settings.sqlite_dir / "ecommerce.db"
+    refused: list[str] = []
+
+    def intruder() -> None:
+        # Each fetch moves the clock 4 h: by the 2nd fetch the original lease (6 h)
+        # would have expired without a heartbeat.
+        with StateDB(db_path, recover_on_open=False) as other:
+            try:
+                other.acquire_run_lock("intruder", now_utc=clock.now, ttl_hours=6)
+            except RunLockedError as exc:
+                refused.append(str(exc))
+
+    fetcher = _ClockedFetcher(clock, intruder, hours_per_fetch=4)
+    summary = PipelineRunner(settings, fetcher=fetcher, now_fn=clock).run(
+        RunOptions(template="ecommerce", run_id="run-long")
+    )
+    assert summary.status == "success"
+    assert len(refused) >= 2 and all("run-long" in msg for msg in refused)
+    assert _lease(db_path) is None
+
+
+def test_lost_lease_aborts_run_without_silver_writes(make_settings: Any, clock: Any) -> None:
+    settings: Settings = make_settings(run_lock_ttl_hours=6.0)
+    db_path = settings.sqlite_dir / "ecommerce.db"
+
+    def steal() -> None:
+        with StateDB(db_path, recover_on_open=False) as other:
+            if (read_run_lease(other.conn) or {}).get("run_id") != "thief":
+                other.acquire_run_lock("thief", now_utc=clock.now + timedelta(hours=7), ttl_hours=6)
+
+    fetcher = _ClockedFetcher(clock, steal, hours_per_fetch=0)
+    with pytest.raises(RunLockedError, match="lost its run lock"):
+        PipelineRunner(settings, fetcher=fetcher, now_fn=clock).run(
+            RunOptions(template="ecommerce", run_id="run-victim")
+        )
+    lease = _lease(db_path)
+    assert lease is not None and lease["run_id"] == "thief"  # victim did not release it
+    with StateDB(db_path, recover_on_open=False) as db:
+        status = db.conn.execute("SELECT status FROM runs WHERE run_id='run-victim'").fetchone()
+        assert status[0] == "failed"
+        assert db.conn.execute("SELECT COUNT(*) FROM clean_items").fetchone()[0] == 0
