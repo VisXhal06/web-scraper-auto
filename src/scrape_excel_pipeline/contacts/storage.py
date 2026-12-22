@@ -20,6 +20,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Self
 
+from scrape_excel_pipeline.storage.sqlite_ops import (
+    Migration,
+    MigrationResult,
+    acquire_run_lease,
+    apply_migrations,
+    read_run_lease,
+    release_run_lease,
+    sql_migration,
+)
+
+# Schema version 1: the contacts schema as it shipped before migrations existed.
+# FROZEN: never edit this text, because migration 1 must stay identical for stores
+# already at v1+. Add every schema change as a new, additive migration below.
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -139,6 +152,29 @@ CREATE TABLE IF NOT EXISTS dead_letter_queue (
     FOREIGN KEY (run_id) REFERENCES runs(run_id)
 ) STRICT;
 """
+
+MIGRATIONS: tuple[Migration, ...] = (sql_migration(1, "baseline_schema", SCHEMA_SQL),)
+SCHEMA_VERSION = MIGRATIONS[-1].version
+
+# Retention deletes runs only when no row still points at them (every run_id
+# column in the contacts schema is a foreign key to runs, except DuckDB's
+# companies.last_run_id). Protected like StateDB.prune_runs: unfinished runs,
+# successful runs inside the recall-baseline window, and the latest success.
+_PRUNE_RUNS_SQL = (
+    "DELETE FROM runs WHERE finished_at_utc IS NOT NULL AND finished_at_utc < ? "
+    "AND NOT (status='success' AND finished_at_utc >= ?) "
+    "AND run_id NOT IN (SELECT run_id FROM runs WHERE status='success' "
+    "AND finished_at_utc IS NOT NULL ORDER BY finished_at_utc DESC LIMIT 1) "
+    "AND NOT EXISTS (SELECT 1 FROM contacts x WHERE x.last_run_id = runs.run_id) "
+    "AND NOT EXISTS (SELECT 1 FROM companies x WHERE x.last_run_id = runs.run_id) "
+    "AND NOT EXISTS (SELECT 1 FROM change_history x WHERE x.run_id = runs.run_id) "
+    "AND NOT EXISTS (SELECT 1 FROM quarantine_log x WHERE x.run_id = runs.run_id) "
+    "AND NOT EXISTS (SELECT 1 FROM dead_letter_queue x WHERE x.run_id = runs.run_id)"
+)
+_DELISTED_COMPANIES_WHERE = (
+    "is_active=0 AND last_seen_at_utc < ? AND NOT EXISTS "
+    "(SELECT 1 FROM contacts k WHERE k.company_domain = companies.domain)"
+)
 
 
 def _ensure_utc(value: datetime, name: str = "datetime") -> datetime:
@@ -329,6 +365,116 @@ class _ContactStoreBase(ABC):
 
     @abstractmethod
     def _tx(self) -> AbstractContextManager[None]: ...
+
+    @abstractmethod
+    def _count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """Run a DELETE/UPDATE and return the number of affected rows."""
+
+    @abstractmethod
+    def _vacuum(self) -> None: ...
+
+    # ------------------------------------------------------------- run lock
+    @abstractmethod
+    def acquire_run_lock(
+        self,
+        run_id: str,
+        *,
+        now_utc: datetime,
+        ttl_hours: float,
+        owner: str | None = None,
+    ) -> dict[str, str]:
+        """Take the one-run-per-store lease; raises ``RunLockedError`` if held."""
+
+    @abstractmethod
+    def release_run_lock(self, run_id: str) -> bool:
+        """Release the lease only when ``run_id`` still owns it."""
+
+    @abstractmethod
+    def read_run_lock(self) -> dict[str, str] | None:
+        """The current lease (live or expired), or None."""
+
+    # ------------------------------------------------------------ retention
+    def apply_retention(
+        self,
+        *,
+        now_utc: datetime,
+        dead_letter_days: int,
+        change_history_days: int,
+        quarantine_days: int,
+        delisted_days: int,
+        runs_days: int,
+        baseline_days: int = 7,
+        vacuum_days: int = 7,
+    ) -> dict[str, int]:
+        """Prune aged rows like ``StateDB`` does after a successful run.
+
+        Each step commits on its own (DuckDB checks foreign keys against the
+        committed state, so children must be gone before their parents).
+        Order: dead letters, history, quarantine, delisted contacts (plus their
+        history), delisted companies without contacts (plus their history), runs.
+        """
+        now = _ensure_utc(now_utc, "now_utc")
+
+        def cutoff(days: int) -> str:
+            return _iso(now - timedelta(days=days))
+
+        counts: dict[str, int] = {}
+        with self._tx():
+            counts["dead_letters"] = self._count(
+                "DELETE FROM dead_letter_queue WHERE failed_at_utc < ?",
+                (cutoff(dead_letter_days),),
+            )
+        with self._tx():
+            counts["change_history"] = self._count(
+                "DELETE FROM change_history WHERE detected_at_utc < ?",
+                (cutoff(change_history_days),),
+            )
+        with self._tx():
+            counts["quarantine"] = self._count(
+                "DELETE FROM quarantine_log WHERE logged_at_utc < ?", (cutoff(quarantine_days),)
+            )
+        delisted_cut = cutoff(delisted_days)
+        with self._tx():
+            self._count(
+                "DELETE FROM change_history WHERE canonical_id IN (SELECT canonical_id "
+                "FROM contacts WHERE is_active=0 AND last_seen_at_utc < ?)",
+                (delisted_cut,),
+            )
+            counts["delisted_contacts"] = self._count(
+                "DELETE FROM contacts WHERE is_active=0 AND last_seen_at_utc < ?",
+                (delisted_cut,),
+            )
+        with self._tx():
+            self._count(
+                "DELETE FROM change_history WHERE canonical_id IN (SELECT domain "
+                f"FROM companies WHERE {_DELISTED_COMPANIES_WHERE})",
+                (delisted_cut,),
+            )
+            counts["delisted_companies"] = self._count(
+                f"DELETE FROM companies WHERE {_DELISTED_COMPANIES_WHERE}", (delisted_cut,)
+            )
+        with self._tx():
+            counts["runs"] = self._count(
+                _PRUNE_RUNS_SQL, (cutoff(runs_days), cutoff(baseline_days))
+            )
+        counts["vacuumed"] = int(self.vacuum_if_due(now, days=vacuum_days))
+        return counts
+
+    def vacuum_if_due(self, now_utc: datetime, days: int = 7) -> bool:
+        """Compact the store when ``days`` have passed since the last compaction."""
+        now = _ensure_utc(now_utc, "now_utc")
+        row = self._one("SELECT value FROM meta WHERE key='last_vacuum_at_utc'")
+        if row is not None:
+            last = _parse_dt(str(row["value"]))
+            if last is not None and now - last < timedelta(days=days):
+                return False
+        self._vacuum()
+        self._exec(
+            "INSERT INTO meta (key, value) VALUES ('last_vacuum_at_utc', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_iso(now),),
+        )
+        return True
 
     # ------------------------------------------------------------------ runs
     def create_run(
@@ -996,16 +1142,30 @@ class _ContactStoreBase(ABC):
 class ContactStore(_ContactStoreBase):
     """One SQLite database per contacts template."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, backup_dir: Path | str | None = None) -> None:
+        """Open (and migrate) one contacts store.
+
+        ``backup_dir`` receives a pre-migration backup when an existing store is
+        upgraded; it defaults to ``<db_dir>/../backups`` (``data/backups``).
+        """
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.backup_dir = (
+            Path(backup_dir) if backup_dir is not None else self.db_path.parent.parent / "backups"
+        )
+        self.migration_result: MigrationResult | None = None
         self.conn: sqlite3.Connection = sqlite3.connect(str(self.db_path), isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.initialize()
+        try:
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            # WAL is set inside initialize(), after the version check, so a
+            # too-new store is never written to.
+            self.initialize()
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         with suppress(sqlite3.Error):
@@ -1023,9 +1183,48 @@ class ContactStore(_ContactStoreBase):
             self.conn.execute("COMMIT")
 
     def initialize(self) -> None:
-        self.conn.executescript(SCHEMA_SQL)
+        """Apply pending migrations (``SchemaTooNewError`` before any write), then PRAGMAs."""
+        self.migration_result = apply_migrations(
+            self.conn,
+            MIGRATIONS,
+            db_label=str(self.db_path),
+            backup_dir=self.backup_dir,
+        )
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
+
+    @property
+    def schema_version(self) -> int:
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def acquire_run_lock(
+        self,
+        run_id: str,
+        *,
+        now_utc: datetime,
+        ttl_hours: float,
+        owner: str | None = None,
+    ) -> dict[str, str]:
+        return acquire_run_lease(
+            self.conn,
+            run_id,
+            now=_ensure_utc(now_utc, "now_utc"),
+            ttl=timedelta(hours=float(ttl_hours)),
+            owner=owner,
+            db_label=f"Contacts store {self.db_path.name}",
+        )
+
+    def release_run_lock(self, run_id: str) -> bool:
+        return release_run_lease(self.conn, run_id)
+
+    def read_run_lock(self) -> dict[str, str] | None:
+        return read_run_lease(self.conn)
+
+    def _count(self, sql: str, params: Sequence[Any] = ()) -> int:
+        return int(self.conn.execute(sql, params).rowcount or 0)
+
+    def _vacuum(self) -> None:
+        self.conn.execute("VACUUM")
 
     def _exec(self, sql: str, params: Sequence[Any] = ()) -> None:
         self.conn.execute(sql, params)
@@ -1040,4 +1239,4 @@ class ContactStore(_ContactStoreBase):
         return [dict(row) for row in self.conn.execute(sql, params)]
 
 
-__all__ = ["ContactStore", "SCHEMA_SQL", "_ensure_utc"]
+__all__ = ["MIGRATIONS", "SCHEMA_SQL", "SCHEMA_VERSION", "ContactStore", "_ensure_utc"]

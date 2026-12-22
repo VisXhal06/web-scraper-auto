@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import yaml
 from curl_cffi import requests as cffi_requests
+from curl_cffi.const import CurlOpt
 from curl_cffi.requests.exceptions import RequestException
 from protego import Protego
 
@@ -112,8 +113,32 @@ def _is_blocked_hostname(host: str) -> bool:
     )
 
 
-def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> tuple[str, str]:
-    """SSRF guard: allow only public http(s) URLs. Returns ``(origin, netloc)``."""
+@dataclass(frozen=True)
+class PublicTarget:
+    """A validated public http(s) target plus the IPs DNS returned for this one check.
+
+    ``addresses`` is empty for IP-literal hosts and when DNS resolution is disabled;
+    then there is nothing to pin. Never cache a ``PublicTarget`` beyond one request.
+    """
+
+    origin: str
+    netloc: str
+    host: str
+    port: int
+    addresses: tuple[str, ...] = ()
+    trailing_dot: bool = False
+
+    def resolve_entries(self) -> list[str]:
+        """``CURLOPT_RESOLVE`` entries (``host:port:ip[,ip]``) pinning the validated IPs."""
+        if not self.addresses:
+            return []
+        joined = ",".join(f"[{ip}]" if ":" in ip else ip for ip in self.addresses)
+        hosts = [self.host, f"{self.host}."] if self.trailing_dot else [self.host]
+        return [f"{host}:{self.port}:{joined}" for host in hosts]
+
+
+def resolve_public_http_url(url: str, *, resolve_dns: bool = True) -> PublicTarget:
+    """SSRF guard that also returns the validated public IPs to pin the connection to."""
     if not isinstance(url, str) or not url.strip():
         raise SSRFBlockedError("URL is empty")
     candidate = url.strip()
@@ -149,6 +174,7 @@ def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> tuple[str
         literal = ipaddress.ip_address(ascii_host.strip("[]"))
     except ValueError:
         literal = None
+    addresses: list[str] = []
     if literal is not None:
         if not _is_public_ip(literal):
             raise SSRFBlockedError(f"Blocked non-public IP address: {literal}")
@@ -169,11 +195,54 @@ def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> tuple[str
                 raise SSRFBlockedError(
                     f"Host {ascii_host!r} resolves to non-public address {address}"
                 )
+            if str(address) not in addresses:
+                addresses.append(str(address))
 
     display_host = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
     netloc = f"{display_host}:{port}" if port is not None and port != default_port else display_host
     origin = f"{scheme}://{netloc}"
-    return origin, netloc
+    return PublicTarget(
+        origin=origin,
+        netloc=netloc,
+        host=ascii_host,
+        port=effective_port,
+        addresses=tuple(addresses),
+        trailing_dot=raw_host.endswith("."),
+    )
+
+
+def validate_public_http_url(url: str, *, resolve_dns: bool = True) -> tuple[str, str]:
+    """SSRF guard: allow only public http(s) URLs. Returns ``(origin, netloc)``."""
+    target = resolve_public_http_url(url, resolve_dns=resolve_dns)
+    return target.origin, target.netloc
+
+
+def send_pinned(session: Any, method: str, url: str, target: PublicTarget, **kwargs: Any) -> Any:
+    """Send one request with curl connecting only to ``target``'s validated IPs.
+
+    Defeats DNS rebinding: libcurl's ``CURLOPT_RESOLVE`` makes the connection use
+    the IPs checked by the SSRF guard instead of resolving the host again, while
+    the URL, ``Host`` header, TLS SNI, and certificate check keep the hostname.
+    The sync ``Session.request`` in curl_cffi 0.17 has no per-request
+    ``curl_options`` argument, but it re-applies ``session.curl_options`` on every
+    request, so the pin is set there for exactly this call and then restored.
+    """
+    send = getattr(session, method)
+    entries = target.resolve_entries()
+    if not entries:
+        return send(url, **kwargs)
+    had_options = hasattr(session, "curl_options")
+    previous = getattr(session, "curl_options", None)
+    base = dict(previous) if isinstance(previous, dict) else {}
+    session.curl_options = {**base, CurlOpt.RESOLVE: entries}
+    try:
+        return send(url, **kwargs)
+    finally:
+        if had_options:
+            session.curl_options = previous
+        else:
+            with contextlib.suppress(AttributeError):
+                del session.curl_options
 
 
 def _parse_retry_after(value: Any, now: datetime) -> float | None:
@@ -292,18 +361,26 @@ class PoliteFetcher:
     def _load_robots(self, origin: str) -> _RobotsRules:
         """Fetch + parse robots.txt; fail closed on 401/403/5xx/network errors.
 
-        Redirects are followed manually (RFC 9309: at least 5 hops). Every hop is
-        SSRF-validated; an unsafe hop, a 3xx without Location, or more than
-        ``MAX_REDIRECTS`` hops means deny-all. The resulting rules apply to the
-        original origin (the caller caches them under it).
+        Redirects are followed manually (RFC 9309: at least 5 hops). Every hop,
+        including the first, is SSRF-validated right before its request and the
+        connection is pinned to the validated IPs; an unsafe hop, a 3xx without
+        Location, or more than ``MAX_REDIRECTS`` hops means deny-all. The
+        resulting rules apply to the original origin (the caller caches them).
         """
         current = self._robots_url(origin)
         headers = {"User-Agent": self._user_agent()}
         response: Any = None
         for _hop in range(MAX_REDIRECTS + 1):
             try:
-                response = self._session.get(
+                target = resolve_public_http_url(current, resolve_dns=self._resolve_dns)
+            except SSRFBlockedError:
+                return _RobotsRules(deny_all=True)
+            try:
+                response = send_pinned(
+                    self._session,
+                    "get",
                     current,
+                    target,
                     timeout=self.timeout_s,
                     allow_redirects=False,
                     headers=headers,
@@ -316,12 +393,8 @@ class PoliteFetcher:
             location = _header(getattr(response, "headers", None) or {}, "location")
             if not location:
                 return _RobotsRules(deny_all=True)
-            target = urljoin(current, location)
-            try:
-                validate_public_http_url(target, resolve_dns=self._resolve_dns)
-            except SSRFBlockedError:
-                return _RobotsRules(deny_all=True)
-            current = target
+            # Validated (and pinned) at the top of the next hop.
+            current = urljoin(current, location)
         else:
             # Still redirecting after MAX_REDIRECTS hops.
             return _RobotsRules(deny_all=True)
@@ -352,8 +425,7 @@ class PoliteFetcher:
         self._robots_cache[origin] = (now, rules)
         return rules
 
-    def _allowed_by_robots(self, url: str) -> bool:
-        origin, _ = validate_public_http_url(url, resolve_dns=self._resolve_dns)
+    def _allowed_by_robots(self, url: str, origin: str) -> bool:
         rules = self._robots_rules(origin)
         if rules.deny_all:
             return False
@@ -415,17 +487,21 @@ class PoliteFetcher:
         current = url
         for _hop in range(MAX_REDIRECTS + 1):
             try:
-                origin, netloc = validate_public_http_url(current, resolve_dns=self._resolve_dns)
+                pinned = resolve_public_http_url(current, resolve_dns=self._resolve_dns)
             except SSRFBlockedError as exc:
                 raise PermanentFetchError(str(exc), url=current) from exc
-            if not self._allowed_by_robots(current):
+            if not self._allowed_by_robots(current, pinned.origin):
                 raise PermanentFetchError(
                     f"Blocked by robots.txt for {current}", url=current, status_code=403
                 )
-            self._pace(netloc)
+            self._pace(pinned.netloc)
             try:
-                response = self._session.get(
+                # Pinned to the IPs validated above, so DNS rebinding cannot redirect it.
+                response = send_pinned(
+                    self._session,
+                    "get",
                     current,
+                    pinned,
                     timeout=self.timeout_s,
                     allow_redirects=False,
                     headers={"User-Agent": self._user_agent()},

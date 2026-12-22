@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 import structlog
+from curl_cffi.const import CurlOpt
 
 from scrape_excel_pipeline.alerts import (
     ALERT_TIMEOUT_S,
@@ -99,6 +100,39 @@ def test_send_run_alert_rejects_hostname_resolving_to_private_ip(monkeypatch) ->
     ok = send_run_alert("https://hooks.example.com/x", PAYLOAD, session_factory=lambda: session)
     assert ok is False
     assert session.posts == []
+
+
+def test_send_run_alert_pins_validated_ip_against_dns_rebinding(monkeypatch) -> None:
+    answers = ["93.184.216.34"]  # first lookup public, every later lookup private
+
+    def fake_getaddrinfo(host: str, port: int, type: int = 0) -> list[Any]:
+        ip = answers.pop(0) if answers else "169.254.169.254"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    session = FakeSession(204)
+    connected: list[str] = []
+
+    def post(url: str, **kwargs: Any) -> FakeResponse:
+        resolve = list(getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE, []))
+        pinned = [
+            entry.split(":", 2)[2]
+            for entry in resolve
+            if entry.startswith("hooks.example.com:443:")
+        ]
+        # Fake curl: use the pin when present, otherwise resolve again (gets the rebind IP).
+        connected.append(
+            pinned[0] if pinned else fake_getaddrinfo("hooks.example.com", 443)[0][4][0]
+        )
+        return FakeSession.post(session, url, resolve=resolve, **kwargs)
+
+    session.post = post  # type: ignore[method-assign]
+    url = "https://hooks.example.com/x"
+    assert send_run_alert(url, PAYLOAD, session_factory=lambda: session) is True
+    (sent,) = session.posts
+    assert sent["resolve"] == ["hooks.example.com:443:93.184.216.34"]
+    assert connected == ["93.184.216.34"]
+    assert not hasattr(session, "curl_options")
 
 
 @pytest.mark.parametrize("url", [None, "", "   "])

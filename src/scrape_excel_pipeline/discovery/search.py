@@ -29,7 +29,8 @@ from scrape_excel_pipeline.core.fetcher import (
     SSRFBlockedError,
     _header,
     _parse_retry_after,
-    validate_public_http_url,
+    resolve_public_http_url,
+    send_pinned,
 )
 from scrape_excel_pipeline.models import utcnow
 
@@ -332,14 +333,20 @@ class BraveSearchClient:
             if self.requests_used >= self.max_requests:
                 raise SearchBudgetExhausted(f"Search request budget of {self.max_requests} reached")
             try:
-                validate_public_http_url(BRAVE_WEB_SEARCH_URL, resolve_dns=self._resolve_dns)
+                target = resolve_public_http_url(
+                    BRAVE_WEB_SEARCH_URL, resolve_dns=self._resolve_dns
+                )
             except SSRFBlockedError as exc:
                 raise SearchProviderError(f"Brave endpoint failed URL validation: {exc}") from None
             self._pace()
             self.requests_used += 1
             try:
-                response = self._get_session().get(
+                # Pinned to the IPs validated above for this one request.
+                response = send_pinned(
+                    self._get_session(),
+                    "get",
                     BRAVE_WEB_SEARCH_URL,
+                    target,
                     params=params,
                     headers=self._headers(),
                     timeout=self.timeout_s,

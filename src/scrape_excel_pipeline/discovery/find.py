@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ from scrape_excel_pipeline.contacts.runner import (
     ContactsRunOptions,
     ContactsRunSummary,
 )
+from scrape_excel_pipeline.contacts.storage_duckdb import read_lock_file
 from scrape_excel_pipeline.discovery.candidates import (
     build_candidates,
     classify_result_url,
@@ -51,6 +53,7 @@ from scrape_excel_pipeline.discovery.search import (
 )
 from scrape_excel_pipeline.models import utcnow
 from scrape_excel_pipeline.storage.bronze import BronzeArchive
+from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError, lease_is_live, read_run_lease
 
 logger = structlog.get_logger(__name__)
 
@@ -61,6 +64,7 @@ DEFAULT_PAGES = 3
 MAX_PAGES = 10
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 MAX_SLUG_CHARS = 60
+_BACKENDS = ("sqlite", "duckdb")
 
 
 @dataclass
@@ -224,6 +228,44 @@ class NicheFinder:
         self._now_fn = now_fn
         self._session_factory = session_factory
 
+    def _read_store_lease(self, backend: str, name: str) -> dict[str, str] | None:
+        """Current lease of the niche store without taking it or creating the file."""
+        if self._store is not None:
+            return self._store.read_run_lock()
+        if backend == "duckdb":
+            return read_lock_file(self.settings.duckdb_dir / f"{name}.duckdb")
+        path = self.settings.sqlite_dir / f"{name}.db"
+        if not path.is_file():
+            return None
+        try:
+            conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                has_meta = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+                ).fetchone()
+                return read_run_lease(conn) if has_meta is not None else None
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError as exc:
+            # Advisory only: the runner's real acquisition stays the guarantee.
+            logger.warning("find_lock_precheck_failed", store=name, error=str(exc))
+            return None
+
+    def _check_store_unlocked(self, backend: str, name: str) -> None:
+        """Refuse early (before billed search) when another run holds a live lock."""
+        lease = self._read_store_lease(backend, name)
+        if not lease_is_live(lease, self._now_fn()):
+            return
+        assert lease is not None
+        raise RunLockedError(
+            f"Contacts store {name} ({backend}) is locked by run {lease.get('run_id')!r} "
+            f"({lease.get('owner', 'unknown owner')}) until {lease.get('expires_at_utc')}; "
+            "another run is in progress. No search requests were made. Wait for it to "
+            f"finish, then inspect it with: scrape-tool db unlock --store {name} "
+            f"--backend {backend} (add --force only if that process is dead)."
+        )
+
     def _search(
         self,
         provider: SearchProvider,
@@ -281,6 +323,15 @@ class NicheFinder:
         stamp = started.strftime("%Y%m%dT%H%M%SZ")
         run_id = options.run_id or f"find-{slug[:30]}-{stamp}-{uuid.uuid4().hex[:6]}"
         summary = FindSummary(niche=niche, slug=slug, queries=queries)
+        backend = (options.backend or self.settings.contacts_backend).strip().lower()
+        if backend not in _BACKENDS:
+            raise ValueError(
+                f"Unsupported contacts storage backend {backend!r}; "
+                f"choose from: {', '.join(_BACKENDS)}"
+            )
+        if not options.dry_run:
+            # A dry run never touches the store, so only real runs check the lock.
+            self._check_store_unlocked(backend, store_name_for(slug))
 
         provider = self._provider or make_search_provider(
             self.settings,

@@ -8,7 +8,7 @@ needs no server or paid service.
 | --- | --- | --- | --- |
 | Bronze | `data/bronze/<template>/dt=YYYY-MM-DD/raw.jsonl.gz` | Append-only raw HTTP bodies plus fetch metadata | `BRONZE_RETENTION_DAYS` (default 7), pruned only after a successful run |
 | Silver | `data/silver/<template>.db` | Clean structured rows, crawl queue, change history, quarantine, dead letters, run audit | Long-lived; per-table retention (section 6), weekly `VACUUM` |
-| Backups | `data/backups/<template>-*.db` | Pre-migration and `scrape-tool db backup` copies | Newest 5 per template |
+| Backups | `data/backups/<name>-*.db` (`.duckdb` for DuckDB stores) | Pre-migration and `scrape-tool db backup` copies of templates and contacts stores | Newest 5 per name and backend |
 | Gold | `data/gold/<template>/` | Latest validated `.xlsx` workbook and requested tabular formats | Overwritten atomically on success; untouched on failure |
 
 ## 1. Why one SQLite file per template
@@ -263,9 +263,13 @@ per-template SQLite DBs are unchanged.
 - `src/scrape_excel_pipeline/storage/bronze.py`: gzip JSONL append/read/prune.
 - `src/scrape_excel_pipeline/models.py`: `CleanRecord`, canonical id and
   `row_hash` computation.
+- `src/scrape_excel_pipeline/contacts/storage.py` and `storage_duckdb.py`:
+  contacts stores with their own `MIGRATIONS`, run lock and retention
+  (section 13).
 - Tests: `tests/test_state_db.py`, `tests/test_state_db_migrations.py`,
   `tests/test_state_db_retention.py`, `tests/test_run_lock.py`,
-  `tests/test_cli_db.py`, `tests/test_bronze.py`, `tests/test_runner_offline.py`.
+  `tests/test_cli_db.py`, `tests/test_contacts_db_maintenance.py`,
+  `tests/test_bronze.py`, `tests/test_runner_offline.py`.
 
 ## 9. Schema migrations
 
@@ -355,7 +359,8 @@ damaged DB never replaces the last good one.
   exception), and only if this run still owns it.
 
 `scrape-tool db stats` shows the current holder. A hard-killed local run blocks
-new runs of that template until the TTL expires.
+new runs of that template until the TTL expires, or until an operator runs
+`scrape-tool db unlock` (section 12).
 
 ## 12. Operator commands (`scrape-tool db`)
 
@@ -366,7 +371,68 @@ new runs of that template until the TTL expires.
 | `db history -t X --id CANONICAL_ID` | No (read-only) | That item's `change_history` rows in time order |
 | `db backup -t X [--keep 5]` | Backup dir only | Consistent copy via the SQLite backup API to `data/backups/<template>-<UTC ts>.db`, then keep the newest N |
 | `db migrate -t X` | Yes | Apply pending migrations now and print `vN -> vM` (otherwise they run on the next open) |
+| `db list` | No (read-only) | Every Silver DB under `SQLITE_DIR` and `DUCKDB_DIR`: kind (`template`, `contacts`, `niche`, `other`), backend, size, schema version, last run start (`busy` when a DuckDB file is open elsewhere) |
+| `db unlock -t X [--force]` | `meta.run_lock` / lock file only | Show the run lock (run, acquired, expires, owner host/pid). An expired lock is cleared; a live lock is refused (exit 1) unless `--force`, which clears it and logs a `run_lock_force_cleared` warning |
 
-`-t` must be an existing template under `templates/`, and the DB file must
-exist. The commands never create an empty DB. The contacts store
-(`data/silver/contacts.db`) is not a template and is rejected for now.
+Every command except `list` takes exactly one target:
+
+- `-t X`: an existing template under `templates/` with an existing DB file.
+- `--store NAME`: a contacts store, `contacts` (base) or `contacts_<slug>`
+  (niche from `scrape-tool find`). The name must match `^[a-z0-9][a-z0-9_-]{0,99}$`
+  (no path parts, so `../x` is rejected) and the file must exist as
+  `SQLITE_DIR/NAME.db` or `DUCKDB_DIR/NAME.duckdb`. When both exist, add
+  `--backend sqlite|duckdb`.
+
+The commands never create an empty DB. `history --store` looks up
+`change_history.canonical_id`: a contact id, or a company domain for company
+rows. Contacts history holds `UPDATED` and `DELISTED` entries (inserts are not
+logged).
+
+Use `--force` only when the holder process is known to be dead (for example
+`db stats` shows an owner `host/pid` that no longer exists). Clearing a live
+lock lets two runs write to the same DB.
+
+## 13. Contacts and niche stores
+
+The contacts stores (`contacts`, `contacts_<slug>`) have the same safety net as
+template DBs:
+
+- **Migrations.** SQLite stores use `PRAGMA user_version` through
+  `sqlite_ops.apply_migrations` (`contacts/storage.py::MIGRATIONS`). DuckDB has
+  no `user_version`, so the version lives in `meta.schema_version`
+  (`storage_duckdb.py::MIGRATIONS`, applied by `apply_duckdb_migrations`; each
+  step and its version bump commit in one transaction). In both, version 1 is
+  the schema as it shipped before migrations, frozen with `IF NOT EXISTS`, so a
+  legacy store (version 0) upgrades in place. A non-empty store is backed up
+  first (`data/backups/<name>-pre-v1-<ts>.db` or `.duckdb`; DuckDB copies use
+  `COPY FROM DATABASE`, because Windows does not allow copying an open DuckDB
+  file). A too-new store raises `SchemaTooNewError` before any write.
+- **Run lock.** `ContactsRunner` takes the lock before it writes the `runs` row
+  and releases it in `finally`, with the same TTL (`run_lock_ttl_hours`). A
+  second run on the same store fails with `RunLockedError` (CLI exit 1); different
+  niche stores never block each other.
+  - SQLite: the `meta.run_lock` lease, exactly as in section 11.
+  - DuckDB: a lock file `NAME.duckdb.lock` next to the DB with the same JSON.
+    DuckDB lets only one process open a file read-write, so a second process
+    could never read a lease stored inside the DB; the file is created
+    atomically and checked before the DB is written. If another process has the
+    DuckDB file open, the open itself fails and is reported as
+    `RunLockedError` too.
+- **Retention** after a successful run (`apply_store_retention`), using the
+  settings from section 6: dead letters, change history, quarantine, delisted
+  contacts (and their history), delisted companies with no contacts left (and
+  their history), then runs. `runs` are kept while any `contacts`,
+  `companies`, `change_history`, `quarantine_log` or `dead_letter_queue` row
+  still references them, plus the same baseline/latest-success protection as
+  `prune_runs`. Weekly compaction: `VACUUM` (SQLite) or `CHECKPOINT` (DuckDB).
+- **Health check.** `db check --store` runs `check_database` for SQLite. For
+  DuckDB it opens the file read-only, counts every expected table and checks
+  `meta.schema_version` (DuckDB has no integrity or foreign-key check pragma).
+- **Prune.** `scrape-tool prune` without `-t` also prunes every contacts store
+  it finds; a store whose lock is live (or whose DuckDB file is open elsewhere)
+  is skipped with a message.
+
+Current contacts schema versions: SQLite 1 (`baseline_schema`), DuckDB 1
+(`baseline_schema`). Add contacts migrations the same way as section 9, in
+`contacts/storage.py` or `contacts/storage_duckdb.py`, with tests in
+`tests/test_contacts_db_maintenance.py`.

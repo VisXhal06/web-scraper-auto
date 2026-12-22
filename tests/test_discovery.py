@@ -7,7 +7,9 @@ import gzip
 import json
 import logging
 import shutil
+import socket
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +22,13 @@ from scrape_excel_pipeline.cli import app
 from scrape_excel_pipeline.config import Settings
 from scrape_excel_pipeline.contacts.catalog import load_catalog
 from scrape_excel_pipeline.contacts.policy import ROLE_EMAIL_LOCALS
-from scrape_excel_pipeline.contacts.runner import ContactsRunner, ContactsRunOptions
+from scrape_excel_pipeline.contacts.runner import (
+    ContactsRunner,
+    ContactsRunOptions,
+    ContactsRunSummary,
+)
 from scrape_excel_pipeline.contacts.storage import ContactStore
+from scrape_excel_pipeline.contacts.storage_duckdb import acquire_lock_file
 from scrape_excel_pipeline.core.fetcher import FixtureFetcher, load_fixture_manifest
 from scrape_excel_pipeline.discovery import find as find_module
 from scrape_excel_pipeline.discovery.candidates import (
@@ -50,6 +57,8 @@ from scrape_excel_pipeline.discovery.search import (
     make_search_provider,
     parse_brave_payload,
 )
+from scrape_excel_pipeline.models import utcnow
+from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DISCOVERY = Path(__file__).resolve().parent / "fixtures" / "discovery"
@@ -148,6 +157,40 @@ def test_brave_request_headers_params_and_key_never_leaks(
     out = capsys.readouterr()
     assert FAKE_KEY not in out.out + out.err
     assert FAKE_KEY not in caplog.text
+
+
+def test_brave_request_is_pinned_to_validated_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import urlsplit
+
+    from curl_cffi.const import CurlOpt
+
+    host = urlsplit(BRAVE_WEB_SEARCH_URL).hostname
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda h, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    session = FakeSession([FakeResponse(200, _payload("brave_page0.json"))])
+    seen: list[Any] = []
+    original_get = session.get
+
+    def get(url: str, **kwargs: Any) -> FakeResponse:
+        seen.append(getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE))
+        return original_get(url, **kwargs)
+
+    session.get = get  # type: ignore[method-assign]
+    client = BraveSearchClient(
+        FAKE_KEY,
+        session_factory=lambda: session,
+        sleep=lambda _s: None,
+        monotonic=lambda: 1000.0,
+        resolve_dns=True,
+    )
+    client.search_page("dentists in pune", 0)
+    assert seen == [[f"{host}:443:93.184.216.34"]]
+    assert not hasattr(session, "curl_options")
 
 
 def test_rate_limited_then_success_honours_retry_after() -> None:
@@ -970,3 +1013,120 @@ def test_fixture_dir_is_self_contained(tmp_path: Path) -> None:
     assert provider.search_page(QUERY, 1).more_results_available is False
     with pytest.raises(SearchBudgetExhausted):
         provider.search_page(QUERY, 2)
+
+
+# ------------------------------------------------- early store-lock check
+NICHE_STORE = "contacts_it-companies-ahmedabad"
+
+
+def _lock_sqlite_store(settings: Settings, clock: Any, run_id: str = "other-run") -> Path:
+    db = settings.sqlite_dir / f"{NICHE_STORE}.db"
+    with ContactStore(db) as store:
+        store.acquire_run_lock(run_id, now_utc=clock(), ttl_hours=settings.run_lock_ttl_hours)
+    return db
+
+
+def _niche_options(**kwargs: Any) -> FindOptions:
+    return FindOptions(niche="IT companies", location="Ahmedabad", formats=["csv"], **kwargs)
+
+
+def test_find_live_lock_refuses_before_any_search(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings()
+    _lock_sqlite_store(settings, clock)
+    session = FakeSession([])  # any search request would raise IndexError
+    with pytest.raises(RunLockedError, match=f"db unlock --store {NICHE_STORE} --backend sqlite"):
+        _finder(settings, clock, provider=_client(session)).run(_niche_options())
+    assert session.calls == []
+    assert not (settings.data_dir / "discovery").exists()
+    assert not (settings.bronze_dir / "discovery").exists()
+
+
+def test_find_live_duckdb_lock_refuses_before_any_search(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    pytest.importorskip("duckdb")
+    settings = make_settings()
+    db = settings.duckdb_dir / f"{NICHE_STORE}.duckdb"
+    acquire_lock_file(
+        db, "other-run", now=clock(), ttl=timedelta(hours=settings.run_lock_ttl_hours)
+    )
+    session = FakeSession([])
+    with pytest.raises(RunLockedError, match=f"db unlock --store {NICHE_STORE} --backend duckdb"):
+        _finder(settings, clock, provider=_client(session)).run(_niche_options(backend="duckdb"))
+    assert session.calls == []
+    assert not db.exists()
+    assert not (settings.data_dir / "discovery").exists()
+
+
+def test_find_expired_lock_does_not_block(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings()
+    _lock_sqlite_store(settings, clock)
+    clock.advance(hours=settings.run_lock_ttl_hours + 1)
+    summary = _finder(settings, clock).run(_niche_options(offline_search_dir=DISCOVERY))
+    assert summary.status == "success"
+    assert summary.requests_used == 2
+
+
+def test_find_dry_run_ignores_live_lock(make_settings: Callable[..., Settings], clock: Any) -> None:
+    settings = make_settings()
+    _lock_sqlite_store(settings, clock)
+    summary = _finder(settings, clock).run(
+        _niche_options(offline_search_dir=DISCOVERY, dry_run=True)
+    )
+    assert summary.status == "dry_run"
+
+
+def test_find_lock_check_never_creates_the_store(
+    make_settings: Callable[..., Settings], clock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = make_settings()
+    db = settings.sqlite_dir / f"{NICHE_STORE}.db"
+    seen: list[bool] = []
+
+    class StubRunner:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def run(self, options: ContactsRunOptions) -> ContactsRunSummary:
+            seen.append(db.exists())
+            return ContactsRunSummary(run_id="stub", status="success")
+
+    monkeypatch.setattr(find_module, "ContactsRunner", StubRunner)
+    summary = _finder(settings, clock).run(_niche_options(offline_search_dir=DISCOVERY))
+    assert summary.status == "success"
+    assert seen == [False]
+    assert not db.exists()
+    assert not settings.sqlite_dir.exists() or not any(settings.sqlite_dir.iterdir())
+
+
+def test_find_rejects_unknown_backend_before_search(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    session = FakeSession([])
+    with pytest.raises(ValueError, match="Unsupported contacts storage backend"):
+        _finder(make_settings(), clock, provider=_client(session)).run(
+            _niche_options(backend="postgres")
+        )
+    assert session.calls == []
+
+
+def test_cli_find_live_lock_exits_1(_cli_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = _cli_env / "silver" / f"{NICHE_STORE}.db"
+    with ContactStore(db) as store:
+        store.acquire_run_lock("other-run", now_utc=utcnow(), ttl_hours=6)
+    session = FakeSession([])
+
+    def provider(settings: Settings, **kwargs: Any) -> BraveSearchClient:
+        return _client(session, max_requests=kwargs["max_requests"])
+
+    monkeypatch.setattr(find_module, "make_search_provider", provider)
+    result = CliRunner().invoke(app, ["find", "IT companies", "--location", "Ahmedabad"])
+    assert result.exit_code == 1
+    assert "is locked by run 'other-run'" in result.output
+    assert f"scrape-tool db unlock --store {NICHE_STORE}" in result.output
+    assert session.calls == []
+    assert not (_cli_env / "discovery").exists()

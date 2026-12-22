@@ -15,6 +15,32 @@ class ContactRepository(Protocol):
 
     def close(self) -> None: ...
 
+    def acquire_run_lock(
+        self,
+        run_id: str,
+        *,
+        now_utc: datetime,
+        ttl_hours: float,
+        owner: str | None = None,
+    ) -> dict[str, str]: ...
+
+    def release_run_lock(self, run_id: str) -> bool: ...
+
+    def read_run_lock(self) -> dict[str, str] | None: ...
+
+    def apply_retention(
+        self,
+        *,
+        now_utc: datetime,
+        dead_letter_days: int,
+        change_history_days: int,
+        quarantine_days: int,
+        delisted_days: int,
+        runs_days: int,
+        baseline_days: int = 7,
+        vacuum_days: int = 7,
+    ) -> dict[str, int]: ...
+
     def create_run(
         self,
         run_id: str,

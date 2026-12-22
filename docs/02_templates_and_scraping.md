@@ -184,9 +184,25 @@ and again on every redirect target:
 - Only `http` and `https` are accepted; redirects that fail validation raise
   `PermanentFetchError` and are never followed.
 
-Note: Python's URL and DNS validation is the gate; network clients can still
-resolve again, so for high-assurance environments pin the resolved IP at the
-transport layer as well.
+### DNS pinning (DNS rebinding defense)
+
+A host could answer DNS with a public IP for the check and a private IP (for
+example `169.254.169.254`) when curl connects. To stop this, every live request
+connects only to the IPs the SSRF check just validated:
+
+- `resolve_public_http_url(url)` runs the same checks and returns a
+  `PublicTarget` (host, port, and the validated public IPs).
+  `validate_public_http_url` still returns `(origin, netloc)` for older callers.
+- `send_pinned(session, method, url, target, ...)` sets libcurl
+  `CURLOPT_RESOLVE` (`host:port:ip[,ip]`, IPv6 in brackets such as
+  `host:443:[2001:db8::1]`) for that one request only. The URL, `Host` header,
+  TLS SNI, and certificate check still use the hostname.
+- Pinned paths: page fetches, each redirect hop, `robots.txt` and each robots
+  redirect hop, run-failure alert webhooks, and the Brave Search client. Each
+  request is validated and pinned again; a resolution is never reused across
+  requests.
+- No pin is needed for IP-literal URLs. Requests made through an HTTP(S) proxy
+  are resolved by the proxy, so pinning does not apply there.
 
 ### `robots.txt` (RFC 9309) via `protego`
 

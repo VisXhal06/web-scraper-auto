@@ -81,7 +81,7 @@ DEFAULT_MAX_EXTRA_PAGES = 3
 MAX_DROP_PCT = 0.25
 DELIST_AFTER_MISSES = 2
 # Silver store file stem: lowercase letters, digits, ``_`` and ``-`` (no path parts).
-_STORE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
+STORE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
 
 # Lower rank = fetched first.
 _LINK_KEYWORDS: tuple[tuple[int, re.Pattern[str]], ...] = (
@@ -291,6 +291,20 @@ def _contact_row(
     }
 
 
+def apply_store_retention(
+    store: ContactRepository, settings: Settings, now_utc: datetime
+) -> dict[str, int]:
+    """Apply the configured Silver retention settings to one contacts store."""
+    return store.apply_retention(
+        now_utc=now_utc,
+        dead_letter_days=settings.dead_letter_retention_days,
+        change_history_days=settings.change_history_retention_days,
+        quarantine_days=settings.quarantine_retention_days,
+        delisted_days=settings.delisted_retention_days,
+        runs_days=settings.runs_retention_days,
+    )
+
+
 class ContactsRunner:
     """Run the contacts enrichment pipeline with injectable fetcher, store, and clock."""
 
@@ -480,14 +494,17 @@ class ContactsRunner:
     @staticmethod
     def _store_name(options: ContactsRunOptions) -> str:
         name = options.store_name or TEMPLATE_NAME
-        if not _STORE_NAME_RE.match(name):
+        if not STORE_NAME_RE.match(name):
             raise ValueError(f"Invalid contacts store name {name!r}")
         return name
 
     def _open_store(self, backend: str, name: str = TEMPLATE_NAME) -> ContactRepository:
+        backup_dir = self.settings.backup_dir
         if backend == "duckdb":
-            return DuckDBContactStore(self.settings.duckdb_dir / f"{name}.duckdb")
-        return ContactStore(self.settings.sqlite_dir / f"{name}.db")
+            return DuckDBContactStore(
+                self.settings.duckdb_dir / f"{name}.duckdb", backup_dir=backup_dir
+            )
+        return ContactStore(self.settings.sqlite_dir / f"{name}.db", backup_dir=backup_dir)
 
     def run(self, options: ContactsRunOptions) -> ContactsRunSummary:
         """Execute one contacts run. Gate failures return ``aborted_gate`` with no Silver/Gold."""
@@ -512,9 +529,16 @@ class ContactsRunner:
         # (domain, reason, digest) of dropped values: in-memory unique counting only.
         drop_keys: set[tuple[str, str, str]] = set()
         run_created = False
+        lock_held = False
         try:
             if store.fetch_run(run_id) is not None:
                 raise ValueError(f"run_id {run_id!r} already exists")
+            # One run at a time per store, taken before the runs row exists. A
+            # refused run (RunLockedError) writes nothing and is not a failed run.
+            store.acquire_run_lock(
+                run_id, now_utc=started, ttl_hours=self.settings.run_lock_ttl_hours
+            )
+            lock_held = True
             run_label = options.run_label or TEMPLATE_NAME
             baseline = store.get_run_baseline(
                 run_label, days=7, exclude_run_id=run_id, now_utc=started
@@ -669,6 +693,11 @@ class ContactsRunner:
             summary.status = "success"
             _finish("success")
             bronze.prune(self.settings.bronze_retention_days, today=finished.date())
+            try:
+                apply_store_retention(store, self.settings, finished)
+            except Exception:
+                # The run already succeeded and Gold is written; retention retries next run.
+                logger.exception("contacts_retention_failed", run_id=run_id)
             logger.info(
                 "contacts_run_success",
                 run_id=run_id,
@@ -691,6 +720,11 @@ class ContactsRunner:
                     logger.exception("contacts_finish_run_failed", run_id=run_id)
             raise
         finally:
+            if lock_held:
+                try:
+                    store.release_run_lock(run_id)
+                except Exception:
+                    logger.exception("contacts_run_lock_release_failed", run_id=run_id)
             if owns_fetcher:
                 with contextlib.suppress(Exception):
                     fetcher.close()
@@ -767,10 +801,12 @@ class ContactsRunner:
 
 
 __all__ = [
+    "STORE_NAME_RE",
+    "TEMPLATE_NAME",
     "ContactsRunOptions",
     "ContactsRunSummary",
     "ContactsRunner",
     "LinkDiscovery",
-    "TEMPLATE_NAME",
+    "apply_store_retention",
     "discover_contact_links",
 ]

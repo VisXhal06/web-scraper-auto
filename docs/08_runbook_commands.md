@@ -6,6 +6,10 @@ root `D:\webscrapingtool`. On this machine Application Control blocks the
 `uv run python -m scrape_excel_pipeline.cli` instead. On Linux/CI the same
 commands work with `uv run scrape-tool`.
 
+New teammate? Read [10_team_onboarding.md](10_team_onboarding.md) first for
+setup, the branch/PR workflow, task recipes and troubleshooting. This runbook
+holds the owner's PC-specific paths and long-running contacts commands.
+
 ## 1. One-time setup
 
 ```powershell
@@ -226,6 +230,9 @@ uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmeda
   `contacts.db` is never touched, and each niche is gated only against earlier runs
   with the same queries, location, country, `--limit` and `--pages`.
 - Exit 1 with "Brave rate limited (or quota exhausted); try later": wait and re-run.
+- Exit 1 with "... is locked by run ..." before any search request: another run
+  is using that niche store, so no billed request was made. Wait, or see
+  section 12 (`db unlock`).
 
 ## 11. Template scraper runs (non-contacts)
 
@@ -256,14 +263,22 @@ uv run python -m scrape_excel_pipeline.cli db history -t ecommerce --id SOME_CAN
 uv run python -m scrape_excel_pipeline.cli db backup -t ecommerce --keep 5
 uv run python -m scrape_excel_pipeline.cli db migrate -t ecommerce
 
-# Retention pruning for template data
+# Contacts and niche stores (SQLite or DuckDB): same commands with --store
+uv run python -m scrape_excel_pipeline.cli db list
+uv run python -m scrape_excel_pipeline.cli db check --store contacts
+uv run python -m scrape_excel_pipeline.cli db backup --store contacts_it-companies --keep 5
+uv run python -m scrape_excel_pipeline.cli db unlock --store contacts_it-companies
+
+# Retention pruning: one template, or (no -t) every template and contacts store
 uv run python -m scrape_excel_pipeline.cli prune -t ecommerce
+uv run python -m scrape_excel_pipeline.cli prune
 ```
 
-- Contacts backups: copy `D:\webscrapingtool\data\silver\contacts.db` after the
-  run finishes (no writer active), or `contacts.duckdb` only when closed.
-- The `db` commands and `prune` target per-template SQLite DBs, not
-  `contacts.db`.
+- Backups of contacts stores: use `db backup --store NAME` (works for DuckDB
+  too); do not copy an open `.duckdb` file.
+- A run refused with "locked by run ..." means another run holds that store. If
+  that process is dead, `db unlock` clears an expired lock, or a live one with
+  `--force`.
 - Never commit `.env`, `data/`, `*.db`, `*.xlsx`, or `*.csv`; they are
   gitignored. Only `.env.example` is committed.
 - If a run prints `aborted_gate`, inspect the reason, fix the input/crawl, and

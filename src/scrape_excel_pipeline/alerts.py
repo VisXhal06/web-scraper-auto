@@ -13,7 +13,12 @@ from typing import Any
 import structlog
 from curl_cffi import requests as cffi_requests
 
-from scrape_excel_pipeline.core.fetcher import SSRFBlockedError, validate_public_http_url
+from scrape_excel_pipeline.core.fetcher import (
+    PublicTarget,
+    SSRFBlockedError,
+    resolve_public_http_url,
+    send_pinned,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -66,7 +71,9 @@ def send_run_alert(
     if not webhook_url or not str(webhook_url).strip():
         return False
     try:
-        validate_public_http_url(str(webhook_url).strip(), resolve_dns=resolve_dns)
+        target: PublicTarget = resolve_public_http_url(
+            str(webhook_url).strip(), resolve_dns=resolve_dns
+        )
     except SSRFBlockedError:
         logger.warning("alert_webhook_rejected", reason="non-public or invalid webhook URL")
         return False
@@ -78,8 +85,12 @@ def send_run_alert(
     try:
         message = build_alert_message(payload)
         session = (session_factory or _default_session)()
-        response = session.post(
+        # Pinned to the validated IPs so a DNS rebind cannot retarget the POST.
+        response = send_pinned(
+            session,
+            "post",
             str(webhook_url).strip(),
+            target,
             json=message,
             timeout=ALERT_TIMEOUT_S,
             allow_redirects=False,

@@ -4,15 +4,38 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, NoReturn
 
+import duckdb
 import questionary
 import structlog
 import typer
 
 from scrape_excel_pipeline.config import Settings, load_settings
-from scrape_excel_pipeline.contacts.runner import ContactsRunner, ContactsRunOptions
+from scrape_excel_pipeline.contacts.repository import ContactRepository
+from scrape_excel_pipeline.contacts.runner import (
+    STORE_NAME_RE,
+    ContactsRunner,
+    ContactsRunOptions,
+    apply_store_retention,
+)
+from scrape_excel_pipeline.contacts.runner import TEMPLATE_NAME as CONTACTS_STORE
+from scrape_excel_pipeline.contacts.storage import SCHEMA_VERSION as CONTACTS_SCHEMA_VERSION
+from scrape_excel_pipeline.contacts.storage import ContactStore
+from scrape_excel_pipeline.contacts.storage_duckdb import SCHEMA_VERSION as DUCKDB_SCHEMA_VERSION
+from scrape_excel_pipeline.contacts.storage_duckdb import (
+    DuckDBContactStore,
+    backup_duckdb_file,
+    check_duckdb_store,
+    clear_lock_file,
+    read_lock_file,
+)
+from scrape_excel_pipeline.contacts.storage_duckdb import (
+    get_schema_version as duckdb_schema_version,
+)
 from scrape_excel_pipeline.core.exporter import (
     SUPPORTED_FORMATS,
     convert_spreadsheet_file,
@@ -21,10 +44,14 @@ from scrape_excel_pipeline.core.runner import PipelineRunner, RunOptions, RunSum
 from scrape_excel_pipeline.storage.bronze import BronzeArchive
 from scrape_excel_pipeline.storage.sqlite_ops import (
     DEFAULT_BACKUP_KEEP,
+    RUN_LOCK_KEY,
+    MigrationResult,
+    RunLockedError,
     SchemaTooNewError,
     backup_database,
     backup_name,
     check_database,
+    lease_is_live,
     prune_backups,
     read_run_lease,
 )
@@ -36,6 +63,8 @@ from scrape_excel_pipeline.templates_engine import (
     load_template,
     scaffold_template,
 )
+
+logger = structlog.get_logger(__name__)
 
 app = typer.Typer(
     name="scrape-tool",
@@ -455,7 +484,9 @@ def prune_cmd(
 ) -> None:
     """Prune Bronze, queue, dead letters, history, quarantine, delisted items, runs; vacuum if due.
 
-    History/quarantine/delisted/runs use the configured retention settings.
+    History/quarantine/delisted/runs use the configured retention settings. Without
+    -t, every contacts store (contacts, contacts_<slug>; SQLite and DuckDB) is
+    pruned too; a store with a live run lock is skipped.
     """
     settings = _load_settings()
     now = datetime.now(UTC)
@@ -486,16 +517,99 @@ def prune_cmd(
             f"delisted={delisted_removed} runs={runs_removed} "
             f"vacuum={'yes' if vacuumed else 'no'}"
         )
+    if template is not None:
+        return
+    failed = False
+    for target in _contacts_store_targets(settings):
+        label = f"{target.name} [{target.backend}]"
+        try:
+            store = _open_contacts_store(target, settings)
+            try:
+                lease = store.read_run_lock()
+                if lease_is_live(lease, now):
+                    typer.echo(
+                        f"{label}: skipped (run {(lease or {}).get('run_id')!r} holds the lock)"
+                    )
+                    continue
+                counts = apply_store_retention(store, settings, now)
+            finally:
+                store.close()
+        except RunLockedError as exc:
+            typer.echo(f"{label}: skipped ({exc})")
+            continue
+        except (SchemaTooNewError, sqlite3.DatabaseError, duckdb.Error) as exc:
+            typer.echo(f"{label}: Error: {exc}", err=True)
+            failed = True
+            continue
+        typer.echo(
+            f"{label}: dlq={counts['dead_letters']} history={counts['change_history']} "
+            f"quarantine={counts['quarantine']} delisted={counts['delisted_contacts']} "
+            f"companies_delisted={counts['delisted_companies']} runs={counts['runs']} "
+            f"vacuum={'yes' if counts['vacuumed'] else 'no'}"
+        )
+    if failed:
+        raise typer.Exit(code=1)
 
 
 # ---------------------------------------------------------------- db sub-app
 db_app = typer.Typer(
-    help="Inspect and maintain per-template Silver SQLite databases (data/silver/<template>.db).",
+    help=(
+        "Inspect and maintain Silver databases: per-template SQLite DBs (-t) and "
+        "contacts stores (--store contacts | contacts_<slug>, SQLite or DuckDB)."
+    ),
     no_args_is_help=True,
 )
 app.add_typer(db_app, name="db")
 
-_TEMPLATE_OPT = typer.Option(..., "-t", "--template", help="Template name.")
+_TEMPLATE_OPT = typer.Option(None, "-t", "--template", help="Template name.")
+_STORE_OPT = typer.Option(
+    None, "--store", help="Contacts store instead of a template: contacts or contacts_<slug>."
+)
+_BACKEND_OPT = typer.Option(
+    None,
+    "--backend",
+    help="With --store: sqlite or duckdb (needed only when both files exist).",
+)
+_STORE_BACKENDS = ("sqlite", "duckdb")
+
+
+@dataclass(frozen=True)
+class _DbTarget:
+    kind: str  # template | contacts | niche
+    name: str
+    path: Path
+    backend: str  # sqlite | duckdb
+
+    @property
+    def is_contacts(self) -> bool:
+        return self.kind in {"contacts", "niche"}
+
+    @property
+    def code_version(self) -> int:
+        if self.backend == "duckdb":
+            return DUCKDB_SCHEMA_VERSION
+        return CONTACTS_SCHEMA_VERSION if self.is_contacts else SCHEMA_VERSION
+
+
+def _fail(message: str) -> NoReturn:
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _store_kind(name: str) -> str | None:
+    """``contacts`` / ``niche`` for valid contacts store names, else None."""
+    if not STORE_NAME_RE.match(name):
+        return None
+    if name == CONTACTS_STORE:
+        return "contacts"
+    return "niche" if name.startswith(f"{CONTACTS_STORE}_") else None
+
+
+def _store_paths(settings: Settings, name: str) -> dict[str, Path]:
+    return {
+        "sqlite": settings.sqlite_dir / f"{name}.db",
+        "duckdb": settings.duckdb_dir / f"{name}.duckdb",
+    }
 
 
 def _template_db_path(settings: Settings, template: str) -> Path:
@@ -503,13 +617,68 @@ def _template_db_path(settings: Settings, template: str) -> Path:
     if not TEMPLATE_NAME_RE.match(template) or template not in list_templates(
         settings.templates_dir
     ):
-        typer.echo(f"Error: unknown template {template!r}", err=True)
-        raise typer.Exit(code=1)
+        _fail(f"unknown template {template!r}")
     path = settings.sqlite_dir / f"{template}.db"
     if not path.is_file():
-        typer.echo(f"Error: no database for template {template!r} at {path}", err=True)
-        raise typer.Exit(code=1)
+        _fail(f"no database for template {template!r} at {path}")
     return path
+
+
+def _resolve_target(
+    settings: Settings, template: str | None, store: str | None, backend: str | None
+) -> _DbTarget:
+    """Exactly one of -t/--store; store names are validated and must already exist."""
+    if (template is None) == (store is None):
+        _fail("pass exactly one of -t/--template or --store")
+    if template is not None:
+        if backend is not None:
+            _fail("--backend applies only to --store")
+        return _DbTarget("template", template, _template_db_path(settings, template), "sqlite")
+    assert store is not None
+    kind = _store_kind(store)
+    if kind is None:
+        _fail(
+            f"invalid store name {store!r}; expected 'contacts' or 'contacts_<slug>' "
+            "(lowercase letters, digits, '_' and '-')"
+        )
+    paths = _store_paths(settings, store)
+    if backend is not None:
+        chosen = backend.strip().lower()
+        if chosen not in _STORE_BACKENDS:
+            _fail(f"unsupported backend {backend!r}; choose sqlite or duckdb")
+        if not paths[chosen].is_file():
+            _fail(f"no {chosen} database for store {store!r} at {paths[chosen]}")
+        return _DbTarget(kind, store, paths[chosen], chosen)
+    existing = [name for name in _STORE_BACKENDS if paths[name].is_file()]
+    if not existing:
+        _fail(
+            f"no database for store {store!r} (looked for {paths['sqlite']} and {paths['duckdb']})"
+        )
+    if len(existing) > 1:
+        _fail(f"store {store!r} exists for both sqlite and duckdb; pass --backend")
+    return _DbTarget(kind, store, paths[existing[0]], existing[0])
+
+
+def _contacts_store_targets(settings: Settings) -> list[_DbTarget]:
+    """Every contacts/niche store file under SQLITE_DIR and DUCKDB_DIR."""
+    found: list[_DbTarget] = []
+    for backend, folder, suffix in (
+        ("sqlite", settings.sqlite_dir, ".db"),
+        ("duckdb", settings.duckdb_dir, ".duckdb"),
+    ):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob(f"*{suffix}")):
+            kind = _store_kind(path.stem)
+            if kind is not None and path.is_file():
+                found.append(_DbTarget(kind, path.stem, path, backend))
+    return found
+
+
+def _open_contacts_store(target: _DbTarget, settings: Settings) -> ContactRepository:
+    if target.backend == "duckdb":
+        return DuckDBContactStore(target.path, backup_dir=settings.backup_dir)
+    return ContactStore(target.path, backup_dir=settings.backup_dir)
 
 
 def _connect_read_only(path: Path) -> sqlite3.Connection:
@@ -517,6 +686,41 @@ def _connect_read_only(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+
+def _connect_target_read_only(target: _DbTarget) -> Any:
+    """Read-only connection (sqlite3 or duckdb); rows support index access."""
+    if target.backend == "duckdb":
+        try:
+            return duckdb.connect(str(target.path), read_only=True)
+        except duckdb.Error as exc:
+            _fail(f"cannot open {target.path} read-only: {str(exc).splitlines()[0]}")
+    return _connect_read_only(target.path)
+
+
+def _table_names(conn: Any, target: _DbTarget) -> list[str]:
+    if target.backend == "duckdb":
+        sql = (
+            "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() "
+            "AND schema_name = 'main' ORDER BY table_name"
+        )
+    else:
+        sql = (
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+    return [str(row[0]) for row in conn.execute(sql).fetchall()]
+
+
+def _schema_version(conn: Any, target: _DbTarget) -> int:
+    if target.backend == "duckdb":
+        return duckdb_schema_version(conn)
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _file_size(path: Path) -> int:
+    wal = path.with_name(path.name + ("-wal" if path.suffix == ".db" else ".wal"))
+    return path.stat().st_size + (wal.stat().st_size if wal.is_file() else 0)
 
 
 def _fmt_size(num_bytes: int) -> str:
@@ -528,57 +732,81 @@ def _fmt_size(num_bytes: int) -> str:
     return f"{num_bytes} B"  # pragma: no cover
 
 
+def _read_target_lease(conn: Any, target: _DbTarget, tables: list[str]) -> dict[str, str] | None:
+    if target.backend == "duckdb":
+        return read_lock_file(target.path)
+    return read_run_lease(conn) if "meta" in tables else None
+
+
+_DB_ERRORS = (sqlite3.DatabaseError, duckdb.Error)
+
+
 @db_app.command("check")
-def db_check_cmd(template: str = _TEMPLATE_OPT) -> None:
-    """Integrity, foreign-key, WAL checkpoint, and schema-version check (exit 1 on any problem)."""
+def db_check_cmd(
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
+) -> None:
+    """Integrity, foreign-key, WAL checkpoint, and schema-version check (exit 1 on any problem).
+
+    DuckDB stores get a read-only open, a row count of every table, and the
+    schema-version check (DuckDB has no integrity_check/foreign_key_check pragma).
+    """
     settings = _load_settings()
-    path = _template_db_path(settings, template)
-    report = check_database(path, expected_version=SCHEMA_VERSION)
+    target = _resolve_target(settings, template, store, backend)
+    if target.backend == "duckdb":
+        report = check_duckdb_store(target.path, expected_version=target.code_version)
+    else:
+        report = check_database(target.path, expected_version=target.code_version)
+    label = target.name
     typer.echo(
-        f"{template}: {path} size={_fmt_size(report.size_bytes)} "
+        f"{label}: {target.path} size={_fmt_size(report.size_bytes)} "
         f"schema_version={report.user_version} integrity={report.integrity or 'n/a'}"
     )
     if not report.ok:
         for problem in report.problems:
             typer.echo(f"  PROBLEM: {problem}", err=True)
-        typer.echo(f"{template}: database check FAILED", err=True)
+        typer.echo(f"{label}: database check FAILED", err=True)
         raise typer.Exit(code=1)
-    typer.echo(f"{template}: database check OK")
+    typer.echo(f"{label}: database check OK")
 
 
 @db_app.command("stats")
-def db_stats_cmd(template: str = _TEMPLATE_OPT) -> None:
-    """Row counts, active vs delisted items, size, schema version, last 5 runs (read-only)."""
+def db_stats_cmd(
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
+) -> None:
+    """Row counts, active vs delisted rows, size, schema version, run lock, last 5 runs."""
     settings = _load_settings()
-    path = _template_db_path(settings, template)
-    wal = path.with_name(path.name + "-wal")
-    size = path.stat().st_size + (wal.stat().st_size if wal.is_file() else 0)
-    conn = _connect_read_only(path)
+    target = _resolve_target(settings, template, store, backend)
+    size = _file_size(target.path)
+    conn = _connect_target_read_only(target)
     try:
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        tables = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        typer.echo(f"Database: {path}")
-        typer.echo(f"Size: {_fmt_size(size)}  Schema version: {version} (code: {SCHEMA_VERSION})")
+        version = _schema_version(conn, target)
+        tables = _table_names(conn, target)
+        typer.echo(f"Database: {target.path}")
+        typer.echo(
+            f"Size: {_fmt_size(size)}  Schema version: {version} (code: {target.code_version})"
+        )
         typer.echo("")
         typer.echo(f"{'table':<20} {'rows':>10}")
         for table in tables:
             count = int(conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
             typer.echo(f"{table:<20} {count:>10}")
-        if "clean_items" in tables:
-            active, delisted = conn.execute(
-                "SELECT COALESCE(SUM(is_active=1), 0), COALESCE(SUM(is_active=0), 0) "
-                "FROM clean_items"
-            ).fetchone()
+        item_tables = ("contacts", "companies") if target.is_contacts else ("clean_items",)
+        present = [table for table in item_tables if table in tables]
+        if present:
             typer.echo("")
-            typer.echo(f"clean_items: active={int(active)} delisted={int(delisted)}")
+        for table in present:
+            active, delisted = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN is_active=1 THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN is_active=0 THEN 1 ELSE 0 END), 0) "
+                f'FROM "{table}"'
+            ).fetchone()
+            typer.echo(f"{table}: active={int(active)} delisted={int(delisted)}")
         if "meta" in tables:
-            lease = read_run_lease(conn)
+            lease = _read_target_lease(conn, target, tables)
             if lease is None:
                 typer.echo("run_lock: none")
             else:
@@ -587,18 +815,16 @@ def db_stats_cmd(template: str = _TEMPLATE_OPT) -> None:
                     f"expires={lease.get('expires_at_utc')}"
                 )
         if "runs" in tables:
+            rows_col = "contacts_clean" if target.is_contacts else "rows_clean"
             typer.echo("")
             typer.echo("Last 5 runs:")
             typer.echo(f"{'run_id':<44} {'status':<13} {'rows':>6}  started_at_utc")
             for row in conn.execute(
-                "SELECT run_id, status, rows_clean, started_at_utc FROM runs "
+                f"SELECT run_id, status, {rows_col}, started_at_utc FROM runs "
                 "ORDER BY started_at_utc DESC, run_id DESC LIMIT 5"
-            ):
-                typer.echo(
-                    f"{row['run_id']:<44} {row['status']:<13} {int(row['rows_clean']):>6}  "
-                    f"{row['started_at_utc']}"
-                )
-    except sqlite3.DatabaseError as exc:
+            ).fetchall():
+                typer.echo(f"{row[0]:<44} {row[1]:<13} {int(row[2]):>6}  {row[3]}")
+    except _DB_ERRORS as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     finally:
@@ -607,80 +833,241 @@ def db_stats_cmd(template: str = _TEMPLATE_OPT) -> None:
 
 @db_app.command("history")
 def db_history_cmd(
-    template: str = _TEMPLATE_OPT,
-    canonical_id: str = typer.Option(..., "--id", help="canonical_id of the item."),
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
+    canonical_id: str = typer.Option(
+        ..., "--id", help="canonical_id of the item (contacts: contact id or company domain)."
+    ),
 ) -> None:
     """Show one item's change_history rows in time order (read-only)."""
     settings = _load_settings()
-    path = _template_db_path(settings, template)
-    conn = _connect_read_only(path)
+    target = _resolve_target(settings, template, store, backend)
+    conn = _connect_target_read_only(target)
     try:
         rows = conn.execute(
             "SELECT detected_at_utc, run_id, change_type, field_name, old_value, new_value "
             "FROM change_history WHERE canonical_id=? ORDER BY detected_at_utc ASC, id ASC",
             (canonical_id,),
         ).fetchall()
-    except sqlite3.DatabaseError as exc:
+    except _DB_ERRORS as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     finally:
         conn.close()
     if not rows:
-        typer.echo(f"No change history for {canonical_id!r} in {template}.")
+        typer.echo(f"No change history for {canonical_id!r} in {target.name}.")
         return
     typer.echo(f"Change history for {canonical_id!r} ({len(rows)} rows):")
     for row in rows:
-        typer.echo(
-            f"{row['detected_at_utc']}  {row['change_type']:<9} {row['field_name']}: "
-            f"{row['old_value']!r} -> {row['new_value']!r}  (run {row['run_id']})"
-        )
+        typer.echo(f"{row[0]}  {row[2]:<9} {row[3]}: {row[4]!r} -> {row[5]!r}  (run {row[1]})")
 
 
 @db_app.command("backup")
 def db_backup_cmd(
-    template: str = _TEMPLATE_OPT,
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
     keep: int = typer.Option(
-        DEFAULT_BACKUP_KEEP, "--keep", min=1, help="Backups to keep for this template."
+        DEFAULT_BACKUP_KEEP, "--keep", min=1, help="Backups to keep for this database."
     ),
 ) -> None:
-    """Consistent copy via the SQLite backup API into the backup dir; prune to --keep."""
+    """Consistent copy into the backup dir (SQLite backup API / DuckDB COPY FROM DATABASE)."""
     settings = _load_settings()
-    path = _template_db_path(settings, template)
-    dest = settings.backup_dir / backup_name(template, datetime.now(UTC))
-    conn = _connect_read_only(path)
+    target = _resolve_target(settings, template, store, backend)
+    now = datetime.now(UTC)
+    suffix = ".duckdb" if target.backend == "duckdb" else ".db"
+    dest = settings.backup_dir / backup_name(target.name, now, suffix=suffix)
     try:
-        written = backup_database(conn, dest)
-    except sqlite3.DatabaseError as exc:
+        if target.backend == "duckdb":
+            written = backup_duckdb_file(target.path, dest)
+        else:
+            conn = _connect_read_only(target.path)
+            try:
+                written = backup_database(conn, dest)
+            finally:
+                conn.close()
+    except _DB_ERRORS as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    finally:
-        conn.close()
-    removed = prune_backups(settings.backup_dir, template, keep)
+    removed = prune_backups(settings.backup_dir, target.name, keep, suffix=suffix)
     typer.echo(f"Backup written: {written}")
     typer.echo(f"Pruned {len(removed)} old backup(s); keeping {keep}.")
 
 
 @db_app.command("migrate")
-def db_migrate_cmd(template: str = _TEMPLATE_OPT) -> None:
+def db_migrate_cmd(
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
+) -> None:
     """Apply pending schema migrations now (they also run automatically on open)."""
     settings = _load_settings()
-    path = _template_db_path(settings, template)
+    target = _resolve_target(settings, template, store, backend)
+    result: MigrationResult | None
     try:
-        with StateDB(path, backup_dir=settings.backup_dir, recover_on_open=False) as db:
-            result = db.migration_result
-    except (SchemaTooNewError, sqlite3.DatabaseError) as exc:
+        if target.is_contacts:
+            opened = _open_contacts_store(target, settings)
+            result = getattr(opened, "migration_result", None)
+            opened.close()
+        else:
+            with StateDB(target.path, backup_dir=settings.backup_dir, recover_on_open=False) as db:
+                result = db.migration_result
+    except (SchemaTooNewError, RunLockedError, *_DB_ERRORS) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
-    if result is None:  # pragma: no cover - StateDB always records a result
+    if result is None:  # pragma: no cover - every store records a result
         raise typer.Exit(code=1)
+    label = target.name
     if not result.applied:
-        typer.echo(f"{template}: schema already at version {result.to_version}; nothing to do.")
+        typer.echo(f"{label}: schema already at version {result.to_version}; nothing to do.")
         return
-    typer.echo(f"{template}: migrated schema v{result.from_version} -> v{result.to_version}")
+    typer.echo(f"{label}: migrated schema v{result.from_version} -> v{result.to_version}")
     for step in result.applied:
         typer.echo(f"  applied {step}")
     if result.backup_path is not None:
         typer.echo(f"  pre-migration backup: {result.backup_path}")
+
+
+def _describe_db(target: _DbTarget) -> tuple[str, str]:
+    """(schema version, last run start) for ``db list``; never raises."""
+    try:
+        if target.backend == "duckdb":
+            conn: Any = duckdb.connect(str(target.path), read_only=True)
+        else:
+            conn = _connect_read_only(target.path)
+    except _DB_ERRORS as exc:
+        busy = "lock" in str(exc).lower() or "another process" in str(exc).lower()
+        return ("busy" if busy else "error"), "-"
+    try:
+        version = str(_schema_version(conn, target))
+        last = "-"
+        if "runs" in _table_names(conn, target):
+            row = conn.execute("SELECT MAX(started_at_utc) FROM runs").fetchone()
+            last = str(row[0]) if row is not None and row[0] is not None else "-"
+        return version, last
+    except _DB_ERRORS:
+        return "error", "-"
+    finally:
+        conn.close()
+
+
+@db_app.command("list")
+def db_list_cmd() -> None:
+    """Every Silver DB under SQLITE_DIR and DUCKDB_DIR: kind, backend, size, schema, last run."""
+    settings = _load_settings()
+    templates = set(list_templates(settings.templates_dir))
+    targets: list[_DbTarget] = []
+    for backend, folder, suffix in (
+        ("sqlite", settings.sqlite_dir, ".db"),
+        ("duckdb", settings.duckdb_dir, ".duckdb"),
+    ):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob(f"*{suffix}")):
+            if not path.is_file():
+                continue
+            stem = path.stem
+            if backend == "sqlite" and stem in templates:
+                kind = "template"
+            else:
+                kind = _store_kind(stem) or "other"
+            targets.append(_DbTarget(kind, stem, path, backend))
+    if not targets:
+        typer.echo(f"No Silver databases under {settings.sqlite_dir} or {settings.duckdb_dir}.")
+        return
+    typer.echo(f"{'kind':<9} {'backend':<7} {'name':<32} {'size':>10} {'schema':>6}  last_run_utc")
+    for target in targets:
+        version, last = _describe_db(target)
+        typer.echo(
+            f"{target.kind:<9} {target.backend:<7} {target.name:<32} "
+            f"{_fmt_size(_file_size(target.path)):>10} {version:>6}  {last}"
+        )
+
+
+def _echo_lease(lease: dict[str, str], live: bool) -> None:
+    typer.echo(
+        f"run_lock: run={lease.get('run_id')} acquired={lease.get('acquired_at_utc')} "
+        f"expires={lease.get('expires_at_utc')} owner={lease.get('owner')} "
+        f"({'LIVE' if live else 'expired'})"
+    )
+
+
+@db_app.command("unlock")
+def db_unlock_cmd(
+    template: str | None = _TEMPLATE_OPT,
+    store: str | None = _STORE_OPT,
+    backend: str | None = _BACKEND_OPT,
+    force: bool = typer.Option(
+        False, "--force", help="Also clear a live, unexpired lock (only if that run is dead)."
+    ),
+) -> None:
+    """Show the run lock; clear it when expired, or with --force when still live."""
+    settings = _load_settings()
+    target = _resolve_target(settings, template, store, backend)
+    now = datetime.now(UTC)
+    label = target.name
+    live = False
+    if target.backend == "duckdb":
+        lease = read_lock_file(target.path)
+        if lease is None:
+            typer.echo(f"{label}: no run lock held.")
+            return
+        live = lease_is_live(lease, now)
+        _echo_lease(lease, live)
+        if live and not force:
+            _fail(
+                f"{label}: the lock is live; refusing to clear it. Wait for the run to finish "
+                "or, if that process is dead, rerun with --force."
+            )
+        clear_lock_file(target.path)
+    else:
+        try:
+            conn = sqlite3.connect(
+                f"{target.path.resolve().as_uri()}?mode=rw", uri=True, isolation_level=None
+            )
+        except sqlite3.DatabaseError as exc:
+            _fail(str(exc))
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'"
+            ).fetchone()
+            sqlite_lease: dict[str, str] | None = None
+            if has_meta is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                sqlite_lease = read_run_lease(conn)
+                if sqlite_lease is not None:
+                    live = lease_is_live(sqlite_lease, now)
+                    _echo_lease(sqlite_lease, live)
+                if sqlite_lease is None or (live and not force):
+                    conn.execute("ROLLBACK")
+                else:
+                    conn.execute("DELETE FROM meta WHERE key=?", (RUN_LOCK_KEY,))
+                    conn.execute("COMMIT")
+        except sqlite3.DatabaseError as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            conn.close()
+            _fail(str(exc))
+        conn.close()
+        if sqlite_lease is None:
+            typer.echo(f"{label}: no run lock held.")
+            return
+        if live and not force:
+            _fail(
+                f"{label}: the lock is live; refusing to clear it. Wait for the run to finish "
+                "or, if that process is dead, rerun with --force."
+            )
+    if live:
+        logger.warning("run_lock_force_cleared", db=str(target.path))
+        typer.echo(
+            f"WARNING: {label}: forcibly cleared a LIVE run lock. If that run is still "
+            "running, two runs can now write to this database.",
+            err=True,
+        )
+    else:
+        typer.echo(f"{label}: cleared expired run lock.")
 
 
 @app.command("score")

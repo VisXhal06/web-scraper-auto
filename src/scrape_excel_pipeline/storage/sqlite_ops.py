@@ -36,7 +36,9 @@ logger = structlog.get_logger(__name__)
 
 DEFAULT_BACKUP_KEEP = 5
 _BACKUP_TS_FORMAT = "%Y%m%dT%H%M%S%fZ"
-_BACKUP_NAME_RE = re.compile(r"^(?P<stem>.+?)-(?:pre-v\d+-)?(?P<ts>\d{8}T\d{12}Z)\.db$")
+_BACKUP_NAME_RE = re.compile(
+    r"^(?P<stem>.+?)-(?:pre-v\d+-)?(?P<ts>\d{8}T\d{12}Z)(?P<suffix>\.[a-z]+)$"
+)
 RUN_LOCK_KEY = "run_lock"
 
 
@@ -151,29 +153,41 @@ def backup_database(conn: sqlite3.Connection, dest_path: Path | str) -> Path:
     return dest
 
 
-def backup_name(stem: str, now: datetime | None = None, *, pre_version: int | None = None) -> str:
+def backup_name(
+    stem: str,
+    now: datetime | None = None,
+    *,
+    pre_version: int | None = None,
+    suffix: str = ".db",
+) -> str:
     ts = _utc(now).strftime(_BACKUP_TS_FORMAT)
     marker = f"pre-v{pre_version}-" if pre_version is not None else ""
-    return f"{stem}-{marker}{ts}.db"
+    return f"{stem}-{marker}{ts}{suffix}"
 
 
-def list_backups(backup_dir: Path, stem: str) -> list[Path]:
-    """Backups for ``stem`` (plain and pre-migration), oldest first by name timestamp."""
+def list_backups(backup_dir: Path, stem: str, *, suffix: str = ".db") -> list[Path]:
+    """Backups for ``stem`` (plain and pre-migration), oldest first by name timestamp.
+
+    ``suffix`` keeps SQLite (``.db``) and DuckDB (``.duckdb``) backups of the same
+    store name apart.
+    """
     if not backup_dir.is_dir():
         return []
     found: list[tuple[str, str, Path]] = []
-    for path in backup_dir.glob(f"{stem}-*.db"):
+    for path in backup_dir.glob(f"{stem}-*{suffix}"):
         match = _BACKUP_NAME_RE.match(path.name)
-        if match and match.group("stem") == stem:
+        if match and match.group("stem") == stem and match.group("suffix") == suffix:
             found.append((match.group("ts"), path.name, path))
     found.sort()
     return [item[2] for item in found]
 
 
-def prune_backups(backup_dir: Path, stem: str, keep: int = DEFAULT_BACKUP_KEEP) -> list[Path]:
+def prune_backups(
+    backup_dir: Path, stem: str, keep: int = DEFAULT_BACKUP_KEEP, *, suffix: str = ".db"
+) -> list[Path]:
     """Delete all but the newest ``keep`` backups for ``stem``; returns removed paths."""
     keep = max(0, int(keep))
-    backups = list_backups(backup_dir, stem)
+    backups = list_backups(backup_dir, stem, suffix=suffix)
     doomed = backups[: max(0, len(backups) - keep)]
     for path in doomed:
         path.unlink(missing_ok=True)

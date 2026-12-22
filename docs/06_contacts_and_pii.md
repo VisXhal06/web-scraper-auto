@@ -44,7 +44,11 @@ Pipeline (`src/scrape_excel_pipeline/contacts/runner.py`):
    completed: homepage fetched, no page failures, link list not capped.
 10. Gold export to `data/gold/contacts/contacts_catalog.{xlsx,csv,...}`. The workbook has
     5 tabs and is formula-safe.
-11. Bronze partitions are pruned only after a successful run.
+11. Bronze partitions and aged Silver rows (retention below) are pruned only after a
+    successful run.
+
+The whole run holds the store's run lock (taken before the `runs` row is written,
+released in `finally`), so two runs never write the same store at once.
 
 Runtime cost is zero: deterministic Python only, no LLM calls.
 
@@ -145,6 +149,12 @@ business contact points. There is no separate mobile-versus-person heuristic.
   successful run.
 - Silver rows that disappear from a completed crawl are delisted after 2 consecutive misses.
 - In a full run (no `--limit`), companies removed from the CSV are delisted after 2 misses.
+- After every successful run, each store (base and every niche store, SQLite or DuckDB)
+  applies the Silver retention settings: dead letters 30 d, quarantine 30 d, change
+  history 180 d, delisted contacts and companies 90 d (with their history), runs 90 d
+  (runs still referenced by any row, recent successful runs and the latest success are
+  kept). `scrape-tool prune` applies the same rules on demand to every store it finds.
+  Details: [docs/01 section 13](01_database_architecture.md).
 
 ## Storage backends
 
@@ -183,16 +193,41 @@ DuckDB backend notes and limitations:
   keeps `last_run_id` as a plain column without the `runs(run_id)` foreign key;
   `contacts.company_domain -> companies.domain` and the other run foreign keys
   remain enforced.
-- **Backups.** Copy `data/duckdb/contacts.duckdb` only after the store is
-  closed, or use `EXPORT DATABASE 'backup_dir'` from a DuckDB session when the
-  file must stay open. The SQLite `scrape-tool db ...` commands apply only to
-  per-template SQLite files.
+- **Backups.** `scrape-tool db backup --store contacts` (or `contacts_<slug>`)
+  writes `data/backups/<name>-<UTC ts>.duckdb` with `COPY FROM DATABASE`. It needs
+  no writer to be active; a plain file copy of an open DuckDB file fails on Windows.
+- **Run lock.** DuckDB stores use a lock file `<name>.duckdb.lock` next to the DB
+  instead of the `meta` lease, because a second process cannot open the DuckDB
+  file at all while a run has it open. `scrape-tool db unlock --store <name>`
+  shows and clears it (see below).
 - **Analytics.** Read-only inspection can run while no writer is active:
   `duckdb.connect('data/duckdb/contacts.duckdb', read_only=True)`. SQLite
   contact Silver DBs can also be attached read-only in DuckDB.
-- **Parity with SQLite semantics.** Retention/pruning is not implemented for
-  either contacts store yet; the `scrape-tool prune` and `scrape-tool db`
-  commands target the template SQLite databases only.
+- **Schema version.** Stored in `meta.schema_version` (DuckDB has no
+  `user_version`); upgrades and the too-new refusal work like SQLite.
+
+## Store maintenance and locks
+
+Every contacts store (`contacts` and each `contacts_<slug>`, SQLite or DuckDB) is
+versioned, locked per run, pruned and checkable like a template DB:
+
+```powershell
+uv run scrape-tool db list
+uv run scrape-tool db check --store contacts_it-companies
+uv run scrape-tool db stats --store contacts
+uv run scrape-tool db history --store contacts --id acme.co.in
+uv run scrape-tool db backup --store contacts --keep 5
+uv run scrape-tool db migrate --store contacts
+uv run scrape-tool db unlock --store contacts_it-companies
+uv run scrape-tool db unlock --store contacts_it-companies --force
+```
+
+- Add `--backend sqlite|duckdb` only when both `NAME.db` and `NAME.duckdb` exist.
+- A run that finds the store locked exits 1 with the holder's run id, owner
+  (`host/pid`) and expiry, and writes nothing. A lock left by a killed process
+  expires after `RUN_LOCK_TTL_HOURS` (default 6). `db unlock` clears an expired
+  lock at once; a live lock only with `--force`, which you should use only when
+  the owner process is gone.
 
 ## CLI
 
@@ -290,8 +325,12 @@ Flow (`src/scrape_excel_pipeline/discovery/`):
      same command still aborts on a > 25% drop.
    - **Gold scoped to this catalog's companies.** Gold is written to
      `data/gold/contacts/<slug>/<slug>.{xlsx,csv,...}`.
-9. `scrape-tool prune` and `scrape-tool db` only handle `<template>.db`; niche
-   stores are not pruned or inspected by them yet, and CI does not persist them.
+9. Each niche store has its own run lock, so two `find` runs for the same niche
+   are refused (exit 1, "locked by run ..."), while different niches run in
+   parallel. Retention runs per niche store after each successful run, and
+   `scrape-tool prune` covers every niche store. Inspect or repair one with
+   `scrape-tool db list`, then `db check|stats|history|backup|migrate|unlock
+   --store contacts_<slug>`. CI does not persist niche stores.
 
 Deny list:
 
@@ -375,6 +414,10 @@ The exit code is 0 on `success` or `dry_run`. It is 1 in these cases:
 - Brave rate limited or quota exhausted before any candidate was found
   (`rate_limited`)
 - the gate aborts
+- another run holds the niche store's run lock. A real (non-dry) run checks this
+  before any search request, so no billed request is spent and no catalog or
+  Bronze is written. The message names `scrape-tool db unlock --store <name>`.
+  An expired lock does not block.
 - a search API error occurs
 - any other error occurs
 

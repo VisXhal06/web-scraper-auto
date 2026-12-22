@@ -7,8 +7,10 @@ import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
+from curl_cffi.const import CurlOpt
 from curl_cffi.requests.exceptions import RequestException
 
 from scrape_excel_pipeline.core.fetcher import (
@@ -17,8 +19,11 @@ from scrape_excel_pipeline.core.fetcher import (
 from scrape_excel_pipeline.core.fetcher import (
     PermanentFetchError,
     PoliteFetcher,
+    PublicTarget,
     SSRFBlockedError,
     TransientFetchError,
+    resolve_public_http_url,
+    send_pinned,
     validate_public_http_url,
 )
 from scrape_excel_pipeline.core.fetcher import (
@@ -359,6 +364,204 @@ def test_robots_redirect_target_rules_are_enforced_for_original_origin() -> None
         fetcher.fetch("https://example.com/private/x")
     assert fetcher.fetch(PAGE_URL).body == "public"
     assert session.urls() == [ROBOTS_URL, www_robots, PAGE_URL]
+
+
+# ------------------------------------------------------------ DNS pinning
+
+PUBLIC_IP = "93.184.216.34"
+OTHER_PUBLIC_IP = "93.184.216.35"
+REBIND_IP = "169.254.169.254"
+
+
+def _pinned_ip(curl_options: Any, host: str, port: int) -> str | None:
+    """Mimic libcurl's CURLOPT_RESOLVE lookup: first address of a matching entry."""
+    for entry in (curl_options or {}).get(CurlOpt.RESOLVE, []):
+        entry_host, entry_port, addresses = entry.split(":", 2)
+        if entry_host == host and int(entry_port) == port:
+            return addresses.split(",")[0].strip("[]")
+    return None
+
+
+class RebindingSession(FakeSession):
+    """Fake curl: connects to a pinned IP when one matches, else resolves DNS again."""
+
+    def __init__(self, routes: dict[str, Any]) -> None:
+        super().__init__(routes)
+        self.connected: list[str] = []
+
+    def get(self, url: str, **kwargs: Any) -> FakeResponse:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        options = getattr(self, "curl_options", None)
+        ip = _pinned_ip(options, host, port)
+        if ip is None:  # unpinned: curl would do its own (attacker-controlled) lookup
+            ip = str(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+        self.connected.append(ip)
+        kwargs["resolve"] = list((options or {}).get(CurlOpt.RESOLVE, []))
+        return super().get(url, **kwargs)
+
+
+def _rebinding_dns(monkeypatch: pytest.MonkeyPatch, answers: dict[str, list[str]]) -> list[str]:
+    """Each host answers its scripted IPs in order, then the private rebind IP forever."""
+    lookups: list[str] = []
+
+    def fake_getaddrinfo(host: str, port: int, type: int = 0) -> list[Any]:
+        lookups.append(host)
+        queue = answers.setdefault(host, [])
+        ip = queue.pop(0) if queue else REBIND_IP
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    return lookups
+
+
+def _dns_fetcher(session: FakeSession) -> PoliteFetcher:
+    return PoliteFetcher(
+        session=session,
+        resolve_dns=True,
+        min_delay_s=0.0,
+        max_attempts=1,
+        sleep=lambda _s: None,
+        rng=random.Random(0),
+        now_fn=lambda: FIXED_NOW,
+    )
+
+
+def test_public_target_resolve_entries_format(monkeypatch: pytest.MonkeyPatch) -> None:
+    _rebinding_dns(monkeypatch, {"example.com": [PUBLIC_IP], "v6.example.com": ["2606:4700::1"]})
+    v4 = resolve_public_http_url("https://Example.COM/x")
+    assert (v4.host, v4.port, v4.addresses) == ("example.com", 443, (PUBLIC_IP,))
+    assert v4.resolve_entries() == [f"example.com:443:{PUBLIC_IP}"]
+    v6 = resolve_public_http_url("http://v6.example.com:8080/x")
+    assert v6.resolve_entries() == ["v6.example.com:8080:[2606:4700::1]"]
+    assert (v6.origin, v6.netloc) == ("http://v6.example.com:8080", "v6.example.com:8080")
+    # IP literals and disabled DNS have nothing to pin.
+    assert resolve_public_http_url("https://[2606:4700:4700::1111]/").resolve_entries() == []
+    assert resolve_public_http_url("https://example.com/", resolve_dns=False).addresses == ()
+
+
+def test_public_target_pins_every_validated_address_and_trailing_dot() -> None:
+    target = PublicTarget(
+        origin="https://example.com",
+        netloc="example.com",
+        host="example.com",
+        port=443,
+        addresses=(PUBLIC_IP, "2606:4700::1"),
+        trailing_dot=True,
+    )
+    assert target.resolve_entries() == [
+        f"example.com:443:{PUBLIC_IP},[2606:4700::1]",
+        f"example.com.:443:{PUBLIC_IP},[2606:4700::1]",
+    ]
+
+
+def test_send_pinned_uses_first_validated_ip_not_rebound_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookups = _rebinding_dns(monkeypatch, {"example.com": [PUBLIC_IP]})
+    target = resolve_public_http_url(PAGE_URL)  # DNS call 1: public
+    session = RebindingSession({PAGE_URL: FakeResponse(200, "ok")})
+    send_pinned(session, "get", PAGE_URL, target, timeout=5.0)
+    assert session.calls[0]["resolve"] == [f"example.com:443:{PUBLIC_IP}"]
+    assert session.connected == [PUBLIC_IP]
+    assert lookups == ["example.com"]  # curl never resolved again
+    assert not hasattr(session, "curl_options")  # pin lasted one request only
+    # Control: unpinned, the fake curl resolves again and hits the rebound IP.
+    unpinned = RebindingSession({PAGE_URL: FakeResponse(200, "ok")})
+    unpinned.get(PAGE_URL)
+    assert unpinned.connected == [REBIND_IP]
+
+
+def test_send_pinned_restores_existing_session_curl_options() -> None:
+    session = FakeSession({PAGE_URL: FakeResponse(200, "ok")})
+    original = {CurlOpt.VERBOSE: 0}
+    session.curl_options = original  # type: ignore[attr-defined]
+    target = PublicTarget("https://example.com", "example.com", "example.com", 443, (PUBLIC_IP,))
+    seen: list[Any] = []
+
+    def record(_url: str, _kwargs: Any) -> FakeResponse:
+        seen.append(dict(session.curl_options))  # type: ignore[attr-defined]
+        return FakeResponse(200, "ok")
+
+    session.routes[PAGE_URL] = record
+    send_pinned(session, "get", PAGE_URL, target)
+    assert seen == [{CurlOpt.VERBOSE: 0, CurlOpt.RESOLVE: [f"example.com:443:{PUBLIC_IP}"]}]
+    assert session.curl_options is original  # type: ignore[attr-defined]
+
+
+def test_fetch_pins_robots_and_page_to_validated_ips(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every validation sees a public IP; any extra lookup (curl re-resolving) gets the rebind IP.
+    _rebinding_dns(monkeypatch, {"example.com": [PUBLIC_IP] * 3})
+    session = RebindingSession(
+        {ROBOTS_URL: FakeResponse(200, ROBOTS_ALLOW), PAGE_URL: FakeResponse(200, "ok")}
+    )
+    assert _dns_fetcher(session).fetch(PAGE_URL).body == "ok"
+    assert session.urls() == [ROBOTS_URL, PAGE_URL]
+    pin = [f"example.com:443:{PUBLIC_IP}"]
+    assert [call["resolve"] for call in session.calls] == [pin, pin]
+    assert session.connected == [PUBLIC_IP, PUBLIC_IP]
+    assert REBIND_IP not in session.connected
+
+
+def test_fetch_redirect_hop_gets_its_own_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    _rebinding_dns(
+        monkeypatch,
+        {"example.com": [PUBLIC_IP] * 4, "other.example.com": [OTHER_PUBLIC_IP] * 4},
+    )
+    session = RebindingSession(
+        {
+            ROBOTS_URL: FakeResponse(200, ROBOTS_ALLOW),
+            PAGE_URL: FakeResponse(302, "", headers={"Location": OTHER_PAGE}),
+            OTHER_ROBOTS: FakeResponse(200, ROBOTS_ALLOW),
+            OTHER_PAGE: FakeResponse(200, "final"),
+        }
+    )
+    assert _dns_fetcher(session).fetch(PAGE_URL).url == OTHER_PAGE
+    pins = {call["url"]: call["resolve"] for call in session.calls}
+    assert pins[PAGE_URL] == [f"example.com:443:{PUBLIC_IP}"]
+    assert pins[OTHER_ROBOTS] == [f"other.example.com:443:{OTHER_PUBLIC_IP}"]
+    assert pins[OTHER_PAGE] == [f"other.example.com:443:{OTHER_PUBLIC_IP}"]
+    assert REBIND_IP not in session.connected
+
+
+def test_robots_redirect_hop_gets_its_own_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    www_robots = "https://www.example.com/robots.txt"
+    _rebinding_dns(
+        monkeypatch, {"example.com": [PUBLIC_IP] * 4, "www.example.com": [OTHER_PUBLIC_IP]}
+    )
+    session = RebindingSession(
+        {
+            ROBOTS_URL: FakeResponse(301, "", headers={"Location": www_robots}),
+            www_robots: FakeResponse(200, ROBOTS_ALLOW),
+            PAGE_URL: FakeResponse(200, "ok"),
+        }
+    )
+    assert _dns_fetcher(session).fetch(PAGE_URL).body == "ok"
+    pins = {call["url"]: call["resolve"] for call in session.calls}
+    assert pins[ROBOTS_URL] == [f"example.com:443:{PUBLIC_IP}"]
+    assert pins[www_robots] == [f"www.example.com:443:{OTHER_PUBLIC_IP}"]
+    assert session.connected == [PUBLIC_IP, OTHER_PUBLIC_IP, PUBLIC_IP]
+
+
+def test_robots_hop_rebinding_to_private_ip_denies(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Page check passes, then the robots validation sees the private answer: fail closed.
+    _rebinding_dns(monkeypatch, {"example.com": [PUBLIC_IP, PUBLIC_IP]})
+    session = RebindingSession({ROBOTS_URL: FakeResponse(200, ROBOTS_ALLOW)})
+    with pytest.raises(PermanentFetchError, match="robots.txt"):
+        _dns_fetcher(session).fetch(PAGE_URL)
+    assert session.calls == []
+
+
+def test_fetch_hostname_resolving_to_private_ip_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _rebinding_dns(monkeypatch, {"example.com": []})  # only the private IP
+    session = RebindingSession({PAGE_URL: FakeResponse(200, "secret")})
+    with pytest.raises(PermanentFetchError, match="non-public"):
+        _dns_fetcher(session).fetch(PAGE_URL)
+    assert session.calls == []
 
 
 # ---------------------------------------------------------- status handling

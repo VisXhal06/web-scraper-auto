@@ -2,6 +2,8 @@
 
 Zero-cost automated web scraping -> deterministic cleaning and validation -> per-template SQLite -> DuckDB/Polars -> formula-safe Excel and multi-format delivery.
 
+> **New teammate? Start with [docs/10_team_onboarding.md](docs/10_team_onboarding.md)** (setup, branch workflow, task recipes, troubleshooting).
+
 - Runtime cost: **Rs 0**. The pipeline is deterministic Python with **0 LLM calls**; OpenCode/free models are build-time maintenance tools only.
 - Python 3.13 managed by `uv`. HTTP uses `curl_cffi` with Chrome impersonation, `lxml.html` for HTML, `protego` for robots.txt.
 - Storage: per-template SQLite Silver DB (WAL + STRICT), optional DuckDB backend for the contacts pipeline, compressed Bronze snapshots, atomic Gold exports.
@@ -54,12 +56,15 @@ uv run scrape-tool run -t ecommerce --max-pages 2 --formats xlsx,csv
 | `scrape-tool convert` | Convert `.xlsx/.xls/.xlsb/.ods/.csv/.tsv/.parquet/.json/.jsonl` to any supported output format; `--sheet`, `-o/--output` |
 | `scrape-tool new-template <name>` | Scaffold `templates/<name>/` from `_starter_template` |
 | `scrape-tool list-templates` | List valid templates and enabled source counts |
-| `scrape-tool prune` | Prune Bronze partitions, completed queue rows, dead letters, old change history, quarantine, delisted items, and runs; VACUUM if due. Optional `-t`, `--bronze-days`, `--queue-days`, `--dlq-days` |
+| `scrape-tool prune` | Prune Bronze partitions, completed queue rows, dead letters, old change history, quarantine, delisted items, and runs; VACUUM if due. Without `-t` it also prunes every contacts store (`contacts`, `contacts_<slug>`), skipping locked ones. Optional `-t`, `--bronze-days`, `--queue-days`, `--dlq-days` |
+| `scrape-tool db list` | Read-only: every Silver DB (templates, `contacts`, niche `contacts_<slug>`; SQLite and DuckDB) with kind, size, schema version, last run |
 | `scrape-tool db check -t X` | Silver DB health check: integrity, foreign keys, WAL checkpoint, schema version; exit 1 on any problem |
 | `scrape-tool db stats -t X` | Read-only: row counts, active vs delisted, size, schema version, run lock, last 5 runs |
 | `scrape-tool db history -t X --id ID` | Read-only: one item's change history in time order |
-| `scrape-tool db backup -t X [--keep 5]` | Consistent copy to `data/backups/<template>-<UTC ts>.db`, keep the newest N |
+| `scrape-tool db backup -t X [--keep 5]` | Consistent copy to `data/backups/<name>-<UTC ts>.db` (`.duckdb` for DuckDB stores), keep the newest N |
 | `scrape-tool db migrate -t X` | Apply pending schema migrations now and print from/to versions |
+| `scrape-tool db unlock -t X [--force]` | Show the run lock; clear it when expired, or when live only with `--force` |
+| `--store NAME` | Use instead of `-t X` on any `db` command above to target a contacts store (`contacts` or `contacts_<slug>`); add `--backend sqlite\|duckdb` only if both files exist |
 
 Optional local UI:
 
@@ -101,7 +106,7 @@ src/scrape_excel_pipeline/
     sqlite_ops.py            shared SQLite helpers: migration runner, backups, health check, run lease
     bronze.py                gzip JSONL Bronze append/read/prune
 tests/                       fully offline tests + saved HTML/JSON fixtures
-docs/                        eight reference guides (see below)
+docs/                        reference guides 01-10 (see below)
 ```
 
 Data layout:
@@ -110,7 +115,7 @@ Data layout:
 | --- | --- | --- |
 | Bronze | `data/bronze/<template>/dt=YYYY-MM-DD/raw.jsonl.gz` | `BRONZE_RETENTION_DAYS` (7), pruned only after a successful run |
 | Silver | `data/silver/<template>.db` | Long-lived; queue 14 d, dead letters 30 d, quarantine 30 d, delisted items 90 d, runs 90 d (recall baseline always kept), change history 180 d, weekly VACUUM |
-| Contacts Silver (optional DuckDB) | `data/duckdb/contacts.duckdb` | Long-lived; same tables and retention semantics as SQLite when `--backend duckdb` / `CONTACTS_BACKEND=duckdb` is selected |
+| Contacts Silver | `data/silver/contacts*.db` or `data/duckdb/contacts*.duckdb` (`--backend duckdb`) | Long-lived; versioned, one run at a time per store, same retention as template DBs after each successful run (dead letters/quarantine 30 d, delisted 90 d, runs 90 d, history 180 d) |
 | Backups | `data/backups/<template>-*.db` | Pre-migration and `db backup` copies; newest 5 per template |
 | Gold | `data/gold/<template>/<base>.<ext>` | Latest validated snapshot; written atomically and untouched on failed/aborted runs |
 
@@ -242,6 +247,7 @@ uv run python -m pytest --record-mode=none
 - [docs/07_script_audit_and_scores.md](docs/07_script_audit_and_scores.md) - audit of the two downloaded scripts, benchmark evidence, scoring rubric, and replacement mapping.
 - [docs/08_runbook_commands.md](docs/08_runbook_commands.md) - copy-paste PowerShell runbook for this PC: niche catalog, dry run, live contacts runs, clean-data formats, re-run semantics, new niches, maintenance.
 - [docs/09_scoring.md](docs/09_scoring.md) - `scrape-tool score`: grade a Gold export against a reference CSV, read the misses workbook, and run the extraction redesign loop.
+- [docs/10_team_onboarding.md](docs/10_team_onboarding.md) - start here as a new teammate: day-1 setup, branch/PR workflow, step-by-step task recipes, routines, hard rules, troubleshooting table, glossary.
 
 ## Challenges and key decisions
 
