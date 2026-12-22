@@ -84,7 +84,7 @@ def test_defaults_come_from_repo_targets_yaml(project_root: Path, monkeypatch) -
     assert settings.contacts_backend == "sqlite"
     assert settings.config_path == project_root.resolve() / "config" / "targets.yaml"
     assert settings.alert_webhook_url is None
-    assert settings.search_provider == "brave"
+    assert settings.search_provider == "serper"
     assert settings.search_api_key is None
 
 

@@ -1,0 +1,43 @@
+{
+  "searchParameters": {
+    "q": "IT companies Ahmedabad",
+    "gl": "in",
+    "hl": "en",
+    "num": 20,
+    "page": 1,
+    "type": "search"
+  },
+  "organic": [
+    {
+      "title": "Top 10 IT Companies in Ahmedabad - Justdial",
+      "link": "https://www.justdial.com/Ahmedabad/IT-Companies/nct-10283246",
+      "snippet": "Find IT companies near you.",
+      "position": 1
+    },
+    {
+      "title": "Web Development Services | Acme Soft",
+      "link": "https://acmesoft.test/services/web-development",
+      "snippet": "Custom <strong>software</strong>. Email john.smith@acmesoft.test for a quote.",
+      "position": 2
+    },
+    {
+      "title": "Nimbus Labs - Cloud Software Company",
+      "link": "https://nimbuslabs.test/",
+      "snippet": "Cloud and SaaS engineering.",
+      "position": 3
+    },
+    {
+      "title": "Home - Brew Cafe",
+      "link": "https://brewcafe.test/",
+      "snippet": "Coffee and snacks.",
+      "position": 4
+    },
+    {
+      "title": "Bad Script Result",
+      "link": "javascript:alert(1)",
+      "snippet": "Should be skipped by the URL guard.",
+      "position": 5
+    }
+  ],
+  "credits": 1
+}

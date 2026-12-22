@@ -1,10 +1,10 @@
-"""Search providers for niche discovery: Brave Search API client and offline fixtures.
+"""Search providers for niche discovery: Serper and Brave API clients plus fixtures.
 
-The Brave client sends one GET per result page to the Brave Web Search endpoint with
-the key in the ``X-Subscription-Token`` header. The key is never logged, echoed,
-put in ``repr`` or exception messages, or archived. Every request counts against a
-per-run budget (``max_requests``), including rate-limit retries, because Brave bills
-per request.
+Each client sends one request per result page with the key in a header (never in
+the URL, logs, ``repr``, exception messages, or Bronze). Every request counts
+against a per-run budget (``max_requests``), including retries, because both
+providers bill per request. Serper includes 2,500 free Google queries without a
+card; Brave bills $5 per 1,000 requests with $5 of free credit each month.
 """
 
 from __future__ import annotations
@@ -39,14 +39,17 @@ logger = structlog.get_logger(__name__)
 BRAVE_WEB_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 BRAVE_MAX_COUNT = 20
 BRAVE_MAX_OFFSET = 9
+SERPER_SEARCH_URL = "https://google.serper.dev/search"
+SERPER_MAX_COUNT = 20
+SERPER_MAX_OFFSET = 9
 MAX_QUERY_CHARS = 600
 MAX_QUERY_WORDS = 75
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_MIN_INTERVAL_S = 1.0
 DEFAULT_MAX_ATTEMPTS = 3
 MAX_BACKOFF_S = 30.0
-SUPPORTED_PROVIDERS: tuple[str, ...] = ("brave",)
-MISSING_KEY_MESSAGE = "Set SEARCH_API_KEY in .env (Brave Search API key)"
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("brave", "serper")
+MISSING_KEY_MESSAGE = "Set SEARCH_API_KEY in .env (API key for SEARCH_PROVIDER)"
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _COUNTRY_RE = re.compile(r"^[A-Za-z]{2}$")
@@ -58,6 +61,17 @@ _HOSTNAME_RE = re.compile(
     rf"^(?=.{{1,253}}$)(?:{_LDH_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?$"
 )
 RATE_LIMITED_MESSAGE = "Brave rate limited (or quota exhausted); try later"
+SERPER_RATE_LIMITED_MESSAGE = "Serper rate limited (or free queries exhausted); try later"
+
+
+def rate_limited_message(provider: str) -> str:
+    """User-facing rate-limit message for the provider that answered 429."""
+    name = (provider or "").strip().lower()
+    if name == "serper":
+        return SERPER_RATE_LIMITED_MESSAGE
+    if name == "brave":
+        return RATE_LIMITED_MESSAGE
+    return "Search API rate limited (or quota exhausted); try later"
 
 
 class SearchProviderError(Exception):
@@ -69,10 +83,10 @@ class SearchBudgetExhausted(SearchProviderError):
 
 
 class SearchRateLimited(SearchProviderError):
-    """Brave answered 429 (rate limit or ``QUOTA_LIMITED``) and no retry is possible.
+    """The search API answered 429 (rate limit or quota) and no retry is possible.
 
     Raised without sleeping when the request budget is already used up, after the
-    last allowed attempt, or immediately on ``QUOTA_LIMITED``.
+    last allowed attempt, or immediately when the quota is exhausted.
     """
 
 
@@ -109,7 +123,7 @@ class SearchPage:
 
 
 class SearchProvider(Protocol):
-    """Pluggable web search backend (Brave today; Tavily/SearXNG can be added later)."""
+    """Pluggable web search backend (Serper and Brave today)."""
 
     name: str
     requests_used: int
@@ -188,6 +202,43 @@ def parse_brave_payload(
         )
     meta = payload.get("query")
     more = bool(meta.get("more_results_available")) if isinstance(meta, dict) else False
+    return tuple(results), more
+
+
+def parse_serper_payload(
+    payload: dict[str, Any],
+    query: str,
+    offset: int,
+    *,
+    page_size: int = SERPER_MAX_COUNT,
+) -> tuple[tuple[SearchResult, ...], bool]:
+    """Read ``organic[]`` results from a Serper Google SERP response.
+
+    Only result URLs passing the public-URL guard are kept; positions are
+    renumbered over kept results. More pages are assumed while a full page of
+    linked results is returned and the page limit (offset 0-9) is not reached.
+    """
+    organic = payload.get("organic")
+    items = (
+        [item for item in organic if isinstance(item, dict)] if isinstance(organic, list) else []
+    )
+    results: list[SearchResult] = []
+    for item in items:
+        link = item.get("link")
+        if not isinstance(link, str) or not is_public_result_url(link.strip()):
+            continue
+        results.append(
+            SearchResult(
+                query=query,
+                offset=offset,
+                position=len(results) + 1,
+                url=link.strip(),
+                title=_plain(item.get("title")),
+                description=_plain(item.get("snippet")),
+            )
+        )
+    linked = sum(1 for item in items if isinstance(item.get("link"), str))
+    more = linked >= max(1, int(page_size)) and 0 <= int(offset) < SERPER_MAX_OFFSET
     return tuple(results), more
 
 
@@ -448,8 +499,235 @@ class BraveSearchClient:
         return f"Brave Search request failed (HTTP {status}{suffix})."
 
 
+class SerperSearchClient:
+    """Budgeted, paced, retrying Serper Google Search client built on curl_cffi."""
+
+    name = "serper"
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        country: str = "IN",
+        search_lang: str = "en",
+        count: int = SERPER_MAX_COUNT,
+        max_requests: int = 3,
+        session_factory: Callable[[], Any] | None = None,
+        impersonate: str = "chrome",
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        min_interval_s: float = DEFAULT_MIN_INTERVAL_S,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+        resolve_dns: bool = True,
+        now_fn: Callable[[], datetime] = utcnow,
+    ) -> None:
+        key = (api_key or "").strip()
+        if not key:
+            raise SearchProviderError(MISSING_KEY_MESSAGE)
+        country_code = (country or "").strip()
+        if not _COUNTRY_RE.match(country_code):
+            raise ValueError(f"country must be a 2-letter code, got {country!r}")
+        self._api_key = key
+        self.country = country_code.upper()
+        self.search_lang = (search_lang or "en").strip().lower()
+        self.count = max(1, min(SERPER_MAX_COUNT, int(count)))
+        self.max_requests = max(0, int(max_requests))
+        self.requests_used = 0
+        self._session_factory = session_factory
+        self._impersonate = impersonate
+        self._session: Any | None = None
+        self.timeout_s = float(timeout_s)
+        self.min_interval_s = max(DEFAULT_MIN_INTERVAL_S, float(min_interval_s))
+        self.max_attempts = max(1, int(max_attempts))
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._resolve_dns = resolve_dns
+        self._now_fn = now_fn
+        self._last_request_at: float | None = None
+
+    def __repr__(self) -> str:
+        return (
+            f"SerperSearchClient(country={self.country!r}, count={self.count}, "
+            f"requests_used={self.requests_used}, max_requests={self.max_requests})"
+        )
+
+    def __enter__(self) -> SerperSearchClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                self._session.close()
+            self._session = None
+
+    def _scrub(self, text: str) -> str:
+        return text.replace(self._api_key, "***")
+
+    def _get_session(self) -> Any:
+        if self._session is None:
+            factory = self._session_factory
+            # trust_env=False: an ambient HTTP(S)_PROXY would bypass the DNS pin.
+            self._session = (
+                factory()
+                if factory
+                else cffi_requests.Session(impersonate=self._impersonate, trust_env=False)
+            )
+        return self._session
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "X-API-KEY": self._api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        }
+
+    def _body(self, query: str, offset: int) -> dict[str, Any]:
+        return {
+            "q": query,
+            "gl": self.country.lower(),
+            "hl": self.search_lang,
+            "num": self.count,
+            "page": int(offset) + 1,
+        }
+
+    def _pace(self) -> None:
+        if self._last_request_at is not None:
+            wait = self.min_interval_s - (self._monotonic() - self._last_request_at)
+            if wait > 0:
+                self._sleep(wait)
+        self._last_request_at = self._monotonic()
+
+    def _backoff(self, attempt: int, retry_after: float | None) -> float:
+        if retry_after is not None:
+            return retry_after  # already capped at RETRY_AFTER_CAP_S (120 s)
+        return min(MAX_BACKOFF_S, 2.0**attempt)
+
+    def _permanent_error_message(self, status: int, payload: Any, code: str) -> str:
+        detail = ""
+        if isinstance(payload, dict):
+            for key_name in ("message", "detail"):
+                raw = payload.get(key_name)
+                if isinstance(raw, str) and raw.strip():
+                    detail = self._scrub(" ".join(raw.split()))[:160]
+                    break
+        if status in (401, 403):
+            suffix = f": {detail}." if detail else "."
+            return (
+                f"Serper refused the request (HTTP {status}){suffix} "
+                "Check SEARCH_API_KEY and your free queries in the Serper dashboard."
+            )
+        suffix = f": {detail}" if detail else (f" ({code})" if code else "")
+        return f"Serper Search request failed (HTTP {status}{suffix})."
+
+    def search_page(self, query: str, offset: int) -> SearchPage:
+        """Fetch one result page; Serper's ``page`` is one-based (offset + 1)."""
+        q = validate_query(query)
+        if not 0 <= int(offset) <= SERPER_MAX_OFFSET:
+            raise ValueError(f"offset must be between 0 and {SERPER_MAX_OFFSET}")
+        body = self._body(q, int(offset))
+        attempt = 0
+        while True:
+            attempt += 1
+            if self.requests_used >= self.max_requests:
+                raise SearchBudgetExhausted(f"Search request budget of {self.max_requests} reached")
+            try:
+                target = resolve_public_http_url(SERPER_SEARCH_URL, resolve_dns=self._resolve_dns)
+            except SSRFBlockedError as exc:
+                raise SearchProviderError(f"Serper endpoint failed URL validation: {exc}") from None
+            self._pace()
+            self.requests_used += 1
+            try:
+                # Pinned to the IPs validated above for this one request.
+                response = send_pinned(
+                    self._get_session(),
+                    "post",
+                    SERPER_SEARCH_URL,
+                    target,
+                    json=body,
+                    headers=self._headers(),
+                    timeout=self.timeout_s,
+                    allow_redirects=False,
+                    accept_encoding="gzip",
+                )
+            except Exception as exc:
+                message = self._scrub(f"{type(exc).__name__}: {exc}")[:300]
+                logger.warning(
+                    "search_network_error", provider=self.name, attempt=attempt, error=message
+                )
+                if attempt >= self.max_attempts:
+                    raise SearchProviderError(
+                        f"Network error calling Serper Search after {attempt} attempts: {message}"
+                    ) from None
+                if self.requests_used >= self.max_requests:
+                    raise SearchBudgetExhausted(
+                        f"Search request budget of {self.max_requests} reached"
+                    ) from None
+                self._sleep(self._backoff(attempt, None))
+                continue
+
+            status = int(getattr(response, "status_code", 0) or 0)
+            now = _as_utc(self._now_fn())
+            payload = _json_body(response)
+            code = _error_code(payload)
+            logger.info(
+                "search_request",
+                provider=self.name,
+                query=q,
+                offset=int(offset),
+                status=status,
+                code=code or None,
+                attempt=attempt,
+            )
+            if 200 <= status <= 299:
+                if not isinstance(payload, dict):
+                    raise SearchProviderError("Serper Search returned a non-JSON response")
+                results, more = parse_serper_payload(payload, q, int(offset), page_size=self.count)
+                return SearchPage(
+                    provider=self.name,
+                    query=q,
+                    offset=int(offset),
+                    status_code=status,
+                    fetched_at_utc=now,
+                    results=results,
+                    more_results_available=more,
+                    raw=payload,
+                )
+            if status == 429 or 500 <= status <= 599:
+                detail = f"HTTP {status}" + (f" {code}" if code else "")
+                retrying = attempt < self.max_attempts
+                if retrying and self.requests_used < self.max_requests:
+                    headers = getattr(response, "headers", None) or {}
+                    retry_after = _parse_retry_after(_header(headers, "retry-after"), now)
+                    self._sleep(self._backoff(attempt, retry_after))
+                    continue
+                if status == 429:
+                    if retrying:
+                        raise SearchRateLimited(
+                            f"Serper Search rate limited ({detail}) and the request budget of "
+                            f"{self.max_requests} is used up."
+                        )
+                    raise SearchRateLimited(
+                        f"Serper Search still rate limited after {attempt} attempts ({detail}). "
+                        "Try again later or lower --pages."
+                    )
+                if retrying:
+                    raise SearchBudgetExhausted(
+                        f"Search request budget of {self.max_requests} reached"
+                    )
+                raise SearchProviderError(
+                    f"Serper Search still failing after {attempt} attempts ({detail}). "
+                    "Try again later or lower --pages."
+                )
+            raise SearchProviderError(self._permanent_error_message(status, payload, code))
+
+
 class FixtureSearchProvider:
-    """Offline provider serving saved Brave JSON responses from a directory.
+    """Offline provider serving saved Brave or Serper JSON responses from a directory.
 
     ``manifest.json`` (optional) maps ``"<query>|<offset>"`` to a file name; without an
     entry, ``page-<offset>.json`` is used. A missing page behaves like the end of results.
@@ -494,7 +772,10 @@ class FixtureSearchProvider:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise SearchProviderError(f"Search fixture is not a JSON object: {path}")
-        results, more = parse_brave_payload(payload, q, int(offset))
+        if isinstance(payload.get("web"), dict):
+            results, more = parse_brave_payload(payload, q, int(offset))
+        else:
+            results, more = parse_serper_payload(payload, q, int(offset))
         return SearchPage(self.name, q, int(offset), 200, now, results, more, payload)
 
 
@@ -510,13 +791,23 @@ def make_search_provider(
     """Build the configured provider; fixtures win when ``offline_dir`` is given."""
     if offline_dir is not None:
         return FixtureSearchProvider(offline_dir, max_requests=max_requests, now_fn=now_fn)
-    provider = (settings.search_provider or "brave").strip().lower()
+    provider = (settings.search_provider or "serper").strip().lower()
     if provider not in SUPPORTED_PROVIDERS:
         raise SearchProviderError(
-            f"Search provider {provider!r} is not supported yet; set SEARCH_PROVIDER=brave"
+            f"Search provider {provider!r} is not supported yet; set SEARCH_PROVIDER="
+            + " or ".join(SUPPORTED_PROVIDERS)
         )
     if not settings.search_api_key or not settings.search_api_key.strip():
         raise SearchProviderError(MISSING_KEY_MESSAGE)
+    if provider == "serper":
+        return SerperSearchClient(
+            settings.search_api_key,
+            country=country,
+            max_requests=max_requests,
+            session_factory=session_factory,
+            impersonate=settings.impersonate,
+            now_fn=now_fn,
+        )
     return BraveSearchClient(
         settings.search_api_key,
         country=country,
@@ -532,15 +823,21 @@ __all__ = [
     "BraveSearchClient",
     "FixtureSearchProvider",
     "MISSING_KEY_MESSAGE",
+    "RATE_LIMITED_MESSAGE",
+    "SERPER_RATE_LIMITED_MESSAGE",
+    "SERPER_SEARCH_URL",
+    "SUPPORTED_PROVIDERS",
     "SearchBudgetExhausted",
     "SearchPage",
     "SearchProvider",
-    "RATE_LIMITED_MESSAGE",
     "SearchProviderError",
     "SearchRateLimited",
     "SearchResult",
-    "make_search_provider",
+    "SerperSearchClient",
     "is_public_result_url",
+    "make_search_provider",
     "parse_brave_payload",
+    "parse_serper_payload",
+    "rate_limited_message",
     "validate_query",
 ]

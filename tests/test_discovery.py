@@ -1,4 +1,4 @@
-"""Offline tests for niche discovery: Brave client, candidates, find orchestration, CLI."""
+"""Offline tests for niche discovery: Serper/Brave clients, candidates, find, CLI."""
 
 from __future__ import annotations
 
@@ -48,14 +48,19 @@ from scrape_excel_pipeline.discovery.search import (
     BRAVE_WEB_SEARCH_URL,
     MISSING_KEY_MESSAGE,
     RATE_LIMITED_MESSAGE,
+    SERPER_RATE_LIMITED_MESSAGE,
+    SERPER_SEARCH_URL,
     BraveSearchClient,
     FixtureSearchProvider,
     SearchBudgetExhausted,
     SearchProviderError,
     SearchRateLimited,
     SearchResult,
+    SerperSearchClient,
     make_search_provider,
     parse_brave_payload,
+    parse_serper_payload,
+    rate_limited_message,
 )
 from scrape_excel_pipeline.models import utcnow
 from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError
@@ -93,6 +98,13 @@ class FakeSession:
             raise item
         return item
 
+    def post(self, url: str, **kwargs: Any) -> FakeResponse:
+        self.calls.append({"url": url, **kwargs})
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
     def close(self) -> None:
         self.closed = True
 
@@ -106,6 +118,25 @@ def _client(
 ) -> BraveSearchClient:
     record = sleeps if sleeps is not None else []
     return BraveSearchClient(
+        FAKE_KEY,
+        country="in",
+        max_requests=max_requests,
+        session_factory=lambda: session,
+        sleep=record.append,
+        monotonic=clock,
+        resolve_dns=False,
+    )
+
+
+def _serper_client(
+    session: FakeSession,
+    sleeps: list[float] | None = None,
+    *,
+    max_requests: int = 3,
+    clock: Callable[[], float] = lambda: 1000.0,
+) -> SerperSearchClient:
+    record = sleeps if sleeps is not None else []
+    return SerperSearchClient(
         FAKE_KEY,
         country="in",
         max_requests=max_requests,
@@ -332,10 +363,190 @@ def test_make_search_provider_requires_key_and_supported_provider(
     )
     assert isinstance(provider, BraveSearchClient)
     assert FAKE_KEY not in repr(provider)
+    serper = make_search_provider(
+        make_settings(search_provider="serper", search_api_key=FAKE_KEY), max_requests=3
+    )
+    assert isinstance(serper, SerperSearchClient)
+    assert FAKE_KEY not in repr(serper)
+    serper.close()
     offline = make_search_provider(
         make_settings(search_api_key=None), max_requests=3, offline_dir=DISCOVERY
     )
     assert isinstance(offline, FixtureSearchProvider)
+
+
+# --------------------------------------------------------------- Serper client
+def test_serper_request_headers_body_and_key_never_leaks(
+    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    session = FakeSession([FakeResponse(200, _payload("serper_page0.json"))])
+    client = _serper_client(session)
+    page = client.search_page(f"  {QUERY} ", 0)
+
+    call = session.calls[0]
+    assert call["url"] == SERPER_SEARCH_URL
+    assert call["json"] == {"q": QUERY, "gl": "in", "hl": "en", "num": 20, "page": 1}
+    assert call["headers"] == {
+        "X-API-KEY": FAKE_KEY,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip",
+    }
+    assert call["accept_encoding"] == "gzip"
+    assert call["allow_redirects"] is False
+    assert call["timeout"] == 20.0
+    assert page.provider == "serper"
+    assert page.more_results_available is False
+    assert len(page.results) == 4
+    assert page.results[1].title == "Web Development Services | Acme Soft"
+    assert "<strong>" not in page.results[1].description
+    assert client.requests_used == 1
+
+    assert FAKE_KEY not in repr(client)
+    client.close()
+    assert session.closed
+    out = capsys.readouterr()
+    assert FAKE_KEY not in out.out + out.err
+    assert FAKE_KEY not in caplog.text
+
+
+def test_serper_page_number_is_one_based() -> None:
+    session = FakeSession([FakeResponse(200, _payload("serper_page1.json"))])
+    page = _serper_client(session).search_page(QUERY, 1)
+    assert session.calls[0]["json"]["page"] == 2
+    assert [r.url for r in page.results] == [
+        "https://acmesoft.test/contact-us",
+        "https://www.facebook.com/brewcafe",
+    ]
+    assert page.more_results_available is False
+
+
+def test_serper_request_is_pinned_to_validated_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    from urllib.parse import urlsplit
+
+    from curl_cffi.const import CurlOpt
+
+    host = urlsplit(SERPER_SEARCH_URL).hostname
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda h, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    session = FakeSession([FakeResponse(200, _payload("serper_page0.json"))])
+    seen: list[Any] = []
+    original_post = session.post
+
+    def post(url: str, **kwargs: Any) -> FakeResponse:
+        seen.append(getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE))
+        return original_post(url, **kwargs)
+
+    session.post = post  # type: ignore[method-assign]
+    client = SerperSearchClient(
+        FAKE_KEY,
+        session_factory=lambda: session,
+        sleep=lambda _s: None,
+        monotonic=lambda: 1000.0,
+        resolve_dns=True,
+    )
+    client.search_page(QUERY, 0)
+    assert seen == [[f"{host}:443:93.184.216.34"]]
+    assert not hasattr(session, "curl_options")
+
+
+def test_serper_rate_limited_then_success_honours_retry_after() -> None:
+    sleeps: list[float] = []
+    session = FakeSession(
+        [
+            FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "7"}),
+            FakeResponse(200, _payload("serper_page1.json")),
+        ]
+    )
+    client = _serper_client(session, sleeps)
+    page = client.search_page(QUERY, 1)
+    assert len(page.results) == 2
+    assert client.requests_used == 2
+    assert 7.0 in sleeps
+
+
+def test_serper_rate_limited_gives_up_after_three_attempts() -> None:
+    session = FakeSession([FakeResponse(429, _payload("serper_rate_limited.json"))] * 3)
+    client = _serper_client(session, max_requests=10)
+    with pytest.raises(SearchRateLimited, match="after 3 attempts") as info:
+        client.search_page(QUERY, 0)
+    assert len(session.calls) == 3
+    assert FAKE_KEY not in str(info.value)
+
+
+def test_serper_retry_budget_is_checked_before_sleeping() -> None:
+    sleeps: list[float] = []
+    session = FakeSession(
+        [FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "60"})]
+    )
+    client = _serper_client(session, sleeps, max_requests=1)
+    with pytest.raises(SearchRateLimited, match="budget of 1"):
+        client.search_page(QUERY, 0)
+    assert len(session.calls) == 1
+    assert client.requests_used == 1
+    assert sleeps == []
+
+
+def test_serper_5xx_without_budget_stops_without_sleeping() -> None:
+    sleeps: list[float] = []
+    session = FakeSession([FakeResponse(503, b"{}")])
+    client = _serper_client(session, sleeps, max_requests=1)
+    with pytest.raises(SearchBudgetExhausted):
+        client.search_page(QUERY, 0)
+    assert sleeps == []
+
+
+def test_serper_permanent_error_scrubs_key() -> None:
+    payload = json.dumps({"message": f"Unauthorized: invalid API key {FAKE_KEY}."}).encode()
+    session = FakeSession([FakeResponse(403, payload)])
+    with pytest.raises(SearchProviderError, match="Serper refused") as info:
+        _serper_client(session, max_requests=10).search_page(QUERY, 0)
+    assert len(session.calls) == 1
+    assert FAKE_KEY not in str(info.value)
+    assert "***" in str(info.value)
+
+
+def test_serper_network_error_message_scrubs_key() -> None:
+    session = FakeSession([RuntimeError(f"boom token={FAKE_KEY}")] * 3)
+    client = _serper_client(session, max_requests=10)
+    with pytest.raises(SearchProviderError) as info:
+        client.search_page(QUERY, 0)
+    assert FAKE_KEY not in str(info.value)
+    assert "***" in str(info.value)
+    assert info.value.__cause__ is None
+
+
+def test_parse_serper_payload_more_flag_and_unsafe_urls() -> None:
+    organic = [{"title": f"Site {i}", "link": f"https://s{i}.test/"} for i in range(20)]
+    payload = {"organic": [{"title": "Bad", "link": "javascript:alert(1)"}, *organic]}
+    results, more = parse_serper_payload(payload, QUERY, 0)
+    assert len(results) == 20
+    assert [r.position for r in results] == list(range(1, 21))
+    assert more is True
+    _, at_limit = parse_serper_payload(payload, QUERY, 9)
+    assert at_limit is False
+    _, short = parse_serper_payload({"organic": organic[:19]}, QUERY, 0)
+    assert short is False
+
+
+def test_fixture_provider_serves_serper_payload(tmp_path: Path) -> None:
+    (tmp_path / "page-0.json").write_bytes(_payload("serper_page1.json"))
+    provider = FixtureSearchProvider(tmp_path, max_requests=2)
+    page = provider.search_page(QUERY, 0)
+    assert len(page.results) == 2
+    assert page.results[0].url == "https://acmesoft.test/contact-us"
+
+
+def test_rate_limited_message_per_provider() -> None:
+    assert rate_limited_message("serper") == SERPER_RATE_LIMITED_MESSAGE
+    assert rate_limited_message("BRAVE") == RATE_LIMITED_MESSAGE
+    assert "rate limited" in rate_limited_message("other")
 
 
 # ---------------------------------------------------------------- candidates
@@ -624,6 +835,26 @@ def test_brave_bronze_archive_has_no_key_or_personal_email(
     for path in settings.data_dir.rglob("*"):
         if path.is_file() and path.suffix != ".gz":
             assert FAKE_KEY.encode() not in path.read_bytes()
+
+
+def test_serper_bronze_archive_uses_provider_and_drops_snippets(
+    make_settings: Callable[..., Settings], clock: Any
+) -> None:
+    settings = make_settings()
+    session = FakeSession([FakeResponse(200, _payload("serper_page0.json"))])
+    summary = _finder(settings, clock, provider=_serper_client(session)).run(
+        FindOptions(niche="IT companies", location="Ahmedabad", dry_run=True)
+    )
+    assert summary.status == "dry_run"
+    assert summary.requests_used == 1
+    files = list((settings.bronze_dir / "discovery").rglob("raw.jsonl.gz"))
+    assert len(files) == 1
+    text = gzip.decompress(files[0].read_bytes()).decode("utf-8")
+    record = json.loads(text.splitlines()[0])
+    assert record["provider"] == "serper"
+    assert FAKE_KEY not in text
+    assert "john.smith" not in text
+    assert "snippet" not in text
 
 
 PERSON_PATH = "/in/ravi-patel-9a1b2c"
@@ -995,6 +1226,25 @@ def test_cli_find_rate_limited_exits_1(_cli_env: Path, monkeypatch: pytest.Monke
     assert result.exit_code == 1
     assert "-> rate_limited" in result.output
     assert RATE_LIMITED_MESSAGE in result.output
+    assert "no usable company websites" not in result.output
+
+
+def test_cli_find_serper_rate_limited_message(
+    _cli_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SEARCH_PROVIDER", "serper")
+    session = FakeSession(
+        [FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "60"})]
+    )
+
+    def provider(settings: Settings, **kwargs: Any) -> SerperSearchClient:
+        return _serper_client(session, max_requests=kwargs["max_requests"])
+
+    monkeypatch.setattr(find_module, "make_search_provider", provider)
+    result = CliRunner().invoke(app, ["find", "IT companies", "--pages", "1"])
+    assert result.exit_code == 1
+    assert "-> rate_limited" in result.output
+    assert SERPER_RATE_LIMITED_MESSAGE in result.output
     assert "no usable company websites" not in result.output
 
 

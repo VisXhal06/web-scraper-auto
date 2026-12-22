@@ -434,7 +434,7 @@ template DBs:
     A live lock file owned by this same process is still refused (a second
     read-write connection inside one process succeeds). Renewal rewrites the
     file atomically (temp file plus `os.replace`).
-  - The `find` pre-check (before any billed search) only reads the lock file
+  - The `find` pre-check (before any search request) only reads the lock file
     and does not open the store, so a live-looking file left by a crash still
     blocks `find` until it expires; the message names `scrape-tool db unlock`.
     `scrape-tool contacts` on that store takes it over as above.

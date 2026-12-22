@@ -43,6 +43,7 @@ from scrape_excel_pipeline.discovery.candidates import (
 )
 from scrape_excel_pipeline.discovery.search import (
     BRAVE_MAX_OFFSET,
+    SERPER_MAX_OFFSET,
     SearchBudgetExhausted,
     SearchPage,
     SearchProvider,
@@ -280,7 +281,8 @@ class NicheFinder:
         seen_roots: set[str] = set()
         active = list(queries)
         offset = 0
-        while active and offset <= BRAVE_MAX_OFFSET and provider.requests_used < budget:
+        max_offset = max(BRAVE_MAX_OFFSET, SERPER_MAX_OFFSET)
+        while active and offset <= max_offset and provider.requests_used < budget:
             still_active: list[str] = []
             for query in active:
                 if provider.requests_used >= budget:

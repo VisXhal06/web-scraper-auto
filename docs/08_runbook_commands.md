@@ -34,8 +34,8 @@ Rs 0). Useful contacts keys:
 | `GOLD_DIR` | `data/gold` |
 | `BRONZE_DIR` | `data/bronze` |
 | `ALERT_WEBHOOK_URL` | blank (optional failure alerts) |
-| `SEARCH_PROVIDER` | `brave` (only provider supported by `find`) |
-| `SEARCH_API_KEY` | your Brave Search API key (only in `.env`; needed by `find`) |
+| `SEARCH_PROVIDER` | `serper` (default; 2,500 free queries, no card) or `brave` |
+| `SEARCH_API_KEY` | your Serper or Brave API key (only in `.env`; needed by `find`) |
 
 ## 2. Path map on this PC
 
@@ -211,10 +211,11 @@ the same command. Duplicate domains are skipped automatically.
 
 ### 10a. Find a niche from the internet (`find`)
 
-One command: Brave web search -> company catalog -> contacts crawl -> clean
-CSV/XLSX. Needs `SEARCH_API_KEY` in `.env`. Each search page is one billed
-request ($5 per 1,000, $5 free credit monthly); `--pages` (default 3, max 10) is
-the total budget per run.
+One command: web search -> company catalog -> contacts crawl -> clean
+CSV/XLSX. Needs `SEARCH_API_KEY` in `.env` plus `SEARCH_PROVIDER=serper`
+(default; 2,500 free Google queries, no card) or `brave` (paid plan, $5 per
+1,000 requests with $5 free credit monthly). Each search page is one request;
+`--pages` (default 3, max 10) is the total budget per run.
 
 ```powershell
 # Review what search finds first (no crawl, no Silver/Gold)
@@ -229,9 +230,10 @@ uv run python -m scrape_excel_pipeline.cli find "IT companies" --location Ahmeda
   (`data\duckdb\contacts_<slug>.duckdb` with `--backend duckdb`). The base
   `contacts.db` is never touched, and each niche is gated only against earlier runs
   with the same queries, location, country, `--limit` and `--pages`.
-- Exit 1 with "Brave rate limited (or quota exhausted); try later": wait and re-run.
+- Exit 1 with "Serper rate limited (or free queries exhausted); try later" (or
+  the Brave equivalent): wait and re-run.
 - Exit 1 with "... is locked by run ..." before any search request: another run
-  is using that niche store, so no billed request was made. Wait, or see
+  is using that niche store, so no search request was made. Wait, or see
   section 12 (`db unlock`).
 
 ## 11. Template scraper runs (non-contacts)
