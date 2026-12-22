@@ -176,12 +176,9 @@ def result_host(url: str) -> str:
     return display_host(url_host(normalized)) if normalized else ""
 
 
-def guess_company_name(title: str, profile_name: str, root: str) -> str:
-    """Prefer Brave's ``profile.name``; else the title segment naming the site; else the root."""
+def guess_company_name(title: str, root: str) -> str:
+    """Prefer the title segment naming the site; else the root label."""
     label = _alnum(root.split(".", 1)[0]) if root else ""
-    profile = clean_text(profile_name) or ""
-    if profile and not ("." in profile and " " not in profile):
-        return profile[:MAX_NAME_CHARS]
     text = clean_text(title) or ""
     segments = [
         segment.strip()
@@ -249,7 +246,7 @@ def build_candidates(results: Iterable[SearchResult], *, limit: int) -> Candidat
             out.dropped[reason] += 1
             continue
         candidate = Candidate(
-            company_name=guess_company_name(result.title, result.profile_name, root),
+            company_name=guess_company_name(result.title, root),
             website_url=homepage,
             domain=display_host(url_host(homepage)),
             root=root,

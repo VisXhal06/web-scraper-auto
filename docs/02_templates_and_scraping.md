@@ -203,8 +203,8 @@ connects only to the IPs the SSRF check just validated:
   the URL, `Host` header, cookie domain and `CURLOPT_RESOLVE` key always match.
   Path, query and fragment are unchanged.
 - Pinned paths: page fetches, each redirect hop, `robots.txt` and each robots
-  redirect hop, run-failure alert webhooks, and the search API clients (Serper and
-  Brave). Each request is validated and pinned again; a resolution is never reused
+  redirect hop, run-failure alert webhooks, and the Serper search API client.
+  Each request is validated and pinned again; a resolution is never reused
   across requests.
 - No pin is needed for IP-literal URLs.
 - Proxies: every curl_cffi `Session` is built with `trust_env=False`, so

@@ -42,7 +42,6 @@ from scrape_excel_pipeline.discovery.candidates import (
     write_catalog_csv,
 )
 from scrape_excel_pipeline.discovery.search import (
-    BRAVE_MAX_OFFSET,
     SERPER_MAX_OFFSET,
     SearchBudgetExhausted,
     SearchPage,
@@ -92,7 +91,7 @@ class FindSummary:
     queries: list[str] = field(default_factory=list)
     requests_used: int = 0
     budget_exhausted: bool = False
-    # Brave answered 429 / QUOTA_LIMITED and search stopped early.
+    # Search API answered 429 / quota exhausted and search stopped early.
     rate_limited: bool = False
     results_seen: int = 0
     candidates_kept: int = 0
@@ -281,8 +280,7 @@ class NicheFinder:
         seen_roots: set[str] = set()
         active = list(queries)
         offset = 0
-        max_offset = max(BRAVE_MAX_OFFSET, SERPER_MAX_OFFSET)
-        while active and offset <= max_offset and provider.requests_used < budget:
+        while active and offset <= SERPER_MAX_OFFSET and provider.requests_used < budget:
             still_active: list[str] = []
             for query in active:
                 if provider.requests_used >= budget:

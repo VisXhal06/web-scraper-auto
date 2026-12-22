@@ -21,22 +21,112 @@
       "position": 2
     },
     {
+      "title": "Nimbus Labs | LinkedIn",
+      "link": "https://www.linkedin.com/company/nimbus-labs",
+      "snippet": "Nimbus Labs on LinkedIn.",
+      "position": 3
+    },
+    {
       "title": "Nimbus Labs - Cloud Software Company",
       "link": "https://nimbuslabs.test/",
       "snippet": "Cloud and SaaS engineering.",
-      "position": 3
+      "position": 4
+    },
+    {
+      "title": "About Us | Acme Soft",
+      "link": "https://acmesoft.test/about-us/",
+      "snippet": "About Acme Soft.",
+      "position": 5
+    },
+    {
+      "title": "Top IT Services Companies in Ahmedabad",
+      "link": "https://clutch.co/in/it-services/ahmedabad",
+      "snippet": "Reviews.",
+      "position": 6
+    },
+    {
+      "title": "Ahmedabad - Wikipedia",
+      "link": "https://en.wikipedia.org/wiki/Ahmedabad",
+      "snippet": "City in Gujarat.",
+      "position": 7
     },
     {
       "title": "Home - Brew Cafe",
       "link": "https://brewcafe.test/",
       "snippet": "Coffee and snacks.",
-      "position": 4
+      "position": 8
     },
     {
-      "title": "Bad Script Result",
-      "link": "javascript:alert(1)",
-      "snippet": "Should be skipped by the URL guard.",
-      "position": 5
+      "title": "IT companies in Ahmedabad | AmbitionBox",
+      "link": "https://www.ambitionbox.com/list-of-companies?location=ahmedabad",
+      "snippet": "Company reviews.",
+      "position": 9
+    },
+    {
+      "title": "Dead Site",
+      "link": "https://deadsite.test/",
+      "snippet": "Legacy site.",
+      "position": 10
+    },
+    {
+      "title": "Best IT companies in Ahmedabad 2026",
+      "link": "https://themanifest.com/in/it-services/companies/ahmedabad",
+      "snippet": "Rankings.",
+      "position": 11
+    },
+    {
+      "title": "Directory filler 12",
+      "link": "https://www.linkedin.com/company/filler-12",
+      "snippet": "Directory filler.",
+      "position": 12
+    },
+    {
+      "title": "Directory filler 13",
+      "link": "https://www.linkedin.com/company/filler-13",
+      "snippet": "Directory filler.",
+      "position": 13
+    },
+    {
+      "title": "Directory filler 14",
+      "link": "https://www.linkedin.com/company/filler-14",
+      "snippet": "Directory filler.",
+      "position": 14
+    },
+    {
+      "title": "Directory filler 15",
+      "link": "https://www.linkedin.com/company/filler-15",
+      "snippet": "Directory filler.",
+      "position": 15
+    },
+    {
+      "title": "Directory filler 16",
+      "link": "https://www.linkedin.com/company/filler-16",
+      "snippet": "Directory filler.",
+      "position": 16
+    },
+    {
+      "title": "Directory filler 17",
+      "link": "https://www.linkedin.com/company/filler-17",
+      "snippet": "Directory filler.",
+      "position": 17
+    },
+    {
+      "title": "Directory filler 18",
+      "link": "https://www.linkedin.com/company/filler-18",
+      "snippet": "Directory filler.",
+      "position": 18
+    },
+    {
+      "title": "Directory filler 19",
+      "link": "https://www.linkedin.com/company/filler-19",
+      "snippet": "Directory filler.",
+      "position": 19
+    },
+    {
+      "title": "Directory filler 20",
+      "link": "https://www.linkedin.com/company/filler-20",
+      "snippet": "Directory filler.",
+      "position": 20
     }
   ],
   "credits": 1

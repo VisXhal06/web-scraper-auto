@@ -275,10 +275,8 @@ Flow (`src/scrape_excel_pipeline/discovery/`):
 1. `find.build_queries` builds the queries. The default is `"<niche> <location>"`.
    Repeated `--query` values replace it. Each query must be 1-600 characters and
    at most 75 words.
-2. `search.make_search_provider` builds the configured client from
-   `SEARCH_PROVIDER` (or `contacts.search_provider`, default `serper`):
-   - **Serper** (`SerperSearchClient`, default):
-     `POST https://google.serper.dev/search` with JSON body `q`,
+2. `search.make_search_provider` builds the Serper client (`SerperSearchClient`):
+   - `POST https://google.serper.dev/search` with JSON body `q`,
      `gl` (`--country`, default `IN`, lowercased), `hl=en`, `num=20` and `page`
      (one-based, offset + 1). Headers: `X-API-KEY`, `Content-Type: application/json`,
      `Accept: application/json`, `Accept-Encoding: gzip`. Reads `organic[]`
@@ -286,27 +284,18 @@ Flow (`src/scrape_excel_pipeline/discovery/`):
      page is requested while a full page of 20 linked results is returned and the
      page limit (10) is not reached. The free tier includes 2,500 queries with no
      card required.
-   - **Brave** (`BraveSearchClient`, `SEARCH_PROVIDER=brave`):
-     `GET https://api.search.brave.com/res/v1/web/search` with query params `q`,
-     `count=20`, `offset` (page index 0-9), `country`, `search_lang=en`,
-     `safesearch=moderate`, `result_filter=web`. Headers: `X-Subscription-Token`,
-     `Accept: application/json`, `Accept-Encoding: gzip`. Reads `web.results[]`
-     (`title`, `url`, `description`, `profile.name`) and
-     `query.more_results_available`.
-   - Both clients validate and DNS-pin the endpoint, send the key only in a
-     request header, pace requests at least 1 s apart, and count every request
+   - The client validates and DNS-pins the endpoint, sends the key only in the
+     `X-API-KEY` header, paces requests at least 1 s apart, and counts every request
      (including retries) against the `--pages` budget.
 3. Paging stops when the first of these happens:
    - the request budget (`--pages`) is used up
-   - `more_results_available` is false (Brave) or fewer than 20 linked results
-     are returned (Serper)
+   - fewer than 20 linked results are returned
    - a page adds no new domains
 4. When several queries are given, pages are fetched round-robin, so each query gets
    its first page before any query gets a second one.
 5. A **minimized** record per search page is archived to Bronze at
    `data/bronze/discovery/dt=YYYY-MM-DD/raw.jsonl.gz`. The raw search payload is
-   never archived, because descriptions/snippets, `extra_snippets` and `profile`
-   blocks can carry people's names and phone numbers.
+   never archived, because snippets can carry people's names and phone numbers.
    - Per page: `run_id`, `provider`, `niche`, `query`, `offset`, `status_code`,
      `fetched_at_utc` (request time), `more_results_available`, `result_count`.
    - Per result, a kept company site: `{rank, url, title, kept: true,
@@ -324,10 +313,9 @@ Flow (`src/scrape_excel_pipeline/discovery/`):
    - Social, directory, marketplace, job-board, listing and media hosts are dropped.
    - Rows are deduplicated by root, and the best rank wins.
    - The list is capped at `--limit`.
-   - The company name comes from Brave's `profile.name` when present. Serper has
-     no profile block, so its title is used. If that is missing, the title segment
-     that matches the domain is used, with ` | `, ` - `, ` :: ` and dashes treated
-     as separators. The last fallback is the domain label.
+   - The company name comes from the result title. The title segment that matches
+     the domain is preferred, with ` | `, ` - `, ` :: ` and dashes treated as
+     separators. The last fallback is the domain label.
    - The homepage is `scheme://host/`. Any subdomain other than `www`, such as
      `blog.` or `careers.`, starts at the root domain instead.
 7. The catalog is written to `data/discovery/<niche-slug>/<UTC ts>-catalog.csv`:
@@ -391,11 +379,7 @@ Drop reasons appear in the summary: `invalid_url`, `directory_or_social`,
 - **How the key is protected.** The client never logs or echoes the key. The key is
   not in `repr(Settings)` or `repr(client)`, not in exception messages, and not in
   Bronze.
-- **Provider.** `SEARCH_PROVIDER` (or `contacts.search_provider`, default
-  `serper`) must be `serper` or `brave`. Other values fail with "not supported
-  yet".
-- **Cost.** Serper includes 2,500 free Google queries per account with no card;
-  Brave bills $5 per 1,000 requests and includes $5 of free credit each month.
+- **Cost.** Serper includes 2,500 free Google queries per account with no card.
   Every page is one request, and so is every rate-limit retry.
   - `--pages` is the total request budget for the run: default 3, hard maximum 10.
   - A default run uses at most 3 requests (free on Serper).
@@ -404,16 +388,13 @@ Drop reasons appear in the summary: `invalid_url`, `directory_or_social`,
     present, capped at 120 s. Requests are paced at least 1 s apart. The budget is
     checked **before** sleeping: when no request is left for a retry, search stops
     at once without waiting.
-  - `429 QUOTA_LIMITED` on Brave fails at once. Any 429 that ends the search sets
-    the `rate_limited` status when no candidates were found: the CLI prints
-    "Serper rate limited (or free queries exhausted); try later" (or the Brave
-    equivalent) and exits 1. With partial results the crawl continues and the CLI
+  - Any 429 that ends the search sets the `rate_limited` status when no candidates
+    were found: the CLI prints "Serper rate limited (or free queries exhausted);
+    try later" and exits 1. With partial results the crawl continues and the CLI
     warns that search stopped early.
   - `401`/`403` fail at once with an actionable message (the key is scrubbed).
-    Brave's `422 SUBSCRIPTION_TOKEN_INVALID` and `404 SUBSCRIPTION_NOT_FOUND` also
-    fail at once with an actionable message.
   - Missing key: without a key and without `--offline-search-fixtures`, the command
-    stops with "Set SEARCH_API_KEY in .env (API key for SEARCH_PROVIDER)".
+    stops with "Set SEARCH_API_KEY in .env (Serper API key)".
 
 ### `find` CLI
 
@@ -435,7 +416,7 @@ uv run scrape-tool find "IT companies" --location Ahmedabad `
 | `--country CC` | 2-letter search country (default `IN`) |
 | `-f/--formats a,b` | Gold formats (default from config) |
 | `--backend sqlite\|duckdb` | Contacts storage backend |
-| `--offline-search-fixtures DIR` | Read saved Brave or Serper JSON instead of calling the API |
+| `--offline-search-fixtures DIR` | Read saved Serper JSON instead of calling the API |
 | `--offline-fixtures DIR` | Serve company pages from `DIR/manifest.json` |
 | `--dry-run` | Search and write the catalog only; no crawl, Silver or Gold |
 | `--config PATH` | Alternate `targets.yaml` |
@@ -456,8 +437,8 @@ The exit code is 0 on `success` or `dry_run`. It is 1 in these cases:
 - a search API error occurs
 - any other error occurs
 
-The offline search fixture directory holds saved Brave (`web.results[]`) or
-Serper (`organic[]`) responses:
+The offline search fixture directory holds saved Serper (`organic[]`)
+responses:
 
 - `manifest.json` can map `"<query>|<offset>"` to a file name.
 - Without a manifest entry, `page-<offset>.json` is used.

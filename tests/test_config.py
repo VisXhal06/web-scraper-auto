@@ -35,7 +35,6 @@ _ENV_KEYS = (
     "CONFIG_PATH",
     "TEMPLATES_DIR",
     "ALERT_WEBHOOK_URL",
-    "SEARCH_PROVIDER",
     "SEARCH_API_KEY",
 )
 
@@ -84,7 +83,6 @@ def test_defaults_come_from_repo_targets_yaml(project_root: Path, monkeypatch) -
     assert settings.contacts_backend == "sqlite"
     assert settings.config_path == project_root.resolve() / "config" / "targets.yaml"
     assert settings.alert_webhook_url is None
-    assert settings.search_provider == "serper"
     assert settings.search_api_key is None
 
 
@@ -92,17 +90,12 @@ def test_search_settings_from_env_and_dotenv(
     project_root: Path, tmp_path: Path, monkeypatch
 ) -> None:
     _clear_env(monkeypatch, dotenv=True)
-    (tmp_path / ".env").write_text(
-        "SEARCH_PROVIDER=Tavily\nSEARCH_API_KEY=dotenv-key\n", encoding="utf-8"
-    )
+    (tmp_path / ".env").write_text("SEARCH_API_KEY=dotenv-key\n", encoding="utf-8")
     settings = load_settings(tmp_path)
-    assert settings.search_provider == "tavily"
     assert settings.search_api_key == "dotenv-key"
     assert "dotenv-key" not in repr(settings)
-    monkeypatch.setenv("SEARCH_PROVIDER", "BRAVE")
     monkeypatch.setenv("SEARCH_API_KEY", "env-key")
     overridden = load_settings(project_root)
-    assert overridden.search_provider == "brave"
     assert overridden.search_api_key == "env-key"
 
 

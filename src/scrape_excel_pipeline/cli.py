@@ -298,7 +298,7 @@ def find_cmd(
 ) -> None:
     """Find company websites for a niche via search, then extract their published contacts."""
     from scrape_excel_pipeline.discovery.find import FindOptions, NicheFinder
-    from scrape_excel_pipeline.discovery.search import rate_limited_message
+    from scrape_excel_pipeline.discovery.search import RATE_LIMITED_MESSAGE
 
     try:
         settings = _load_settings(config)
@@ -345,12 +345,9 @@ def find_cmd(
         if contacts.gate_reason:
             typer.echo(f"  gate: {contacts.gate_reason}")
     if summary.status == "rate_limited":
-        typer.echo(f"  {rate_limited_message(settings.search_provider)}", err=True)
+        typer.echo(f"  {RATE_LIMITED_MESSAGE}", err=True)
     elif summary.rate_limited:
-        typer.echo(
-            f"  search stopped early: {rate_limited_message(settings.search_provider)}",
-            err=True,
-        )
+        typer.echo(f"  search stopped early: {RATE_LIMITED_MESSAGE}", err=True)
     if summary.status == "no_candidates":
         typer.echo("  no usable company websites in the search results", err=True)
     for path in summary.outputs:

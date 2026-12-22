@@ -56,7 +56,6 @@ class Settings:
     impersonate: str
     user_agent_token: str
     alert_webhook_url: str | None = field(default=None, repr=False)
-    search_provider: str = "serper"
     search_api_key: str | None = field(default=None, repr=False)
 
 
@@ -136,11 +135,6 @@ def load_settings(project_root: Path | None = None) -> Settings:
     contacts_backend = (
         _env_str("CONTACTS_BACKEND", str(contacts_cfg.get("backend") or "sqlite")).strip().lower()
     )
-    search_provider = (
-        _env_str("SEARCH_PROVIDER", str(contacts_cfg.get("search_provider") or "serper"))
-        .strip()
-        .lower()
-    )
 
     return Settings(
         project_root=root,
@@ -194,6 +188,5 @@ def load_settings(project_root: Path | None = None) -> Settings:
             "USER_AGENT_TOKEN", str(limits_cfg.get("user_agent_token", "DataCatalogBot"))
         ),
         alert_webhook_url=_env_optional_str("ALERT_WEBHOOK_URL"),
-        search_provider=search_provider,
         search_api_key=_env_optional_str("SEARCH_API_KEY"),
     )

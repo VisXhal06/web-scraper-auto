@@ -1,4 +1,4 @@
-"""Offline tests for niche discovery: Serper/Brave clients, candidates, find, CLI."""
+"""Offline tests for niche discovery: Serper client, candidates, find, CLI."""
 
 from __future__ import annotations
 
@@ -45,12 +45,9 @@ from scrape_excel_pipeline.discovery.find import (
     store_name_for,
 )
 from scrape_excel_pipeline.discovery.search import (
-    BRAVE_WEB_SEARCH_URL,
     MISSING_KEY_MESSAGE,
     RATE_LIMITED_MESSAGE,
-    SERPER_RATE_LIMITED_MESSAGE,
     SERPER_SEARCH_URL,
-    BraveSearchClient,
     FixtureSearchProvider,
     SearchBudgetExhausted,
     SearchProviderError,
@@ -58,9 +55,7 @@ from scrape_excel_pipeline.discovery.search import (
     SearchResult,
     SerperSearchClient,
     make_search_provider,
-    parse_brave_payload,
     parse_serper_payload,
-    rate_limited_message,
 )
 from scrape_excel_pipeline.models import utcnow
 from scrape_excel_pipeline.storage.sqlite_ops import RunLockedError
@@ -69,7 +64,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DISCOVERY = Path(__file__).resolve().parent / "fixtures" / "discovery"
 CONTACT_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "contacts"
 QUERY = "IT companies Ahmedabad"
-FAKE_KEY = "BSA-test-secret-key-0123456789"
+FAKE_KEY = "serper-test-secret-key-0123456789"
 
 
 def _payload(name: str) -> bytes:
@@ -109,25 +104,6 @@ class FakeSession:
         self.closed = True
 
 
-def _client(
-    session: FakeSession,
-    sleeps: list[float] | None = None,
-    *,
-    max_requests: int = 3,
-    clock: Callable[[], float] = lambda: 1000.0,
-) -> BraveSearchClient:
-    record = sleeps if sleeps is not None else []
-    return BraveSearchClient(
-        FAKE_KEY,
-        country="in",
-        max_requests=max_requests,
-        session_factory=lambda: session,
-        sleep=record.append,
-        monotonic=clock,
-        resolve_dns=False,
-    )
-
-
 def _serper_client(
     session: FakeSession,
     sleeps: list[float] | None = None,
@@ -147,225 +123,12 @@ def _serper_client(
     )
 
 
-# --------------------------------------------------------------- Brave client
-def test_brave_request_headers_params_and_key_never_leaks(
-    caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
-) -> None:
-    caplog.set_level(logging.DEBUG)
-    session = FakeSession([FakeResponse(200, _payload("brave_page0.json"))])
-    client = _client(session)
-    page = client.search_page(f"  {QUERY} ", 0)
-
-    call = session.calls[0]
-    assert call["url"] == BRAVE_WEB_SEARCH_URL
-    assert call["params"] == {
-        "q": QUERY,
-        "count": "20",
-        "offset": "0",
-        "country": "IN",
-        "search_lang": "en",
-        "safesearch": "moderate",
-        "result_filter": "web",
-    }
-    assert call["headers"] == {
-        "X-Subscription-Token": FAKE_KEY,
-        "Accept": "application/json",
-        "Accept-Encoding": "gzip",
-    }
-    assert call["accept_encoding"] == "gzip"
-    assert call["allow_redirects"] is False
-    assert call["timeout"] == 20.0
-    assert page.more_results_available is True
-    assert len(page.results) == 11
-    first_kept = page.results[1]
-    assert first_kept.profile_name == "Acme Soft"
-    assert "<strong>" not in first_kept.description
-    assert client.requests_used == 1
-
-    assert FAKE_KEY not in repr(client)
-    client.close()
-    assert session.closed
-    out = capsys.readouterr()
-    assert FAKE_KEY not in out.out + out.err
-    assert FAKE_KEY not in caplog.text
-
-
-def test_brave_request_is_pinned_to_validated_ip(monkeypatch: pytest.MonkeyPatch) -> None:
-    from urllib.parse import urlsplit
-
-    from curl_cffi.const import CurlOpt
-
-    host = urlsplit(BRAVE_WEB_SEARCH_URL).hostname
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda h, port, type=0: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
-        ],
-    )
-    session = FakeSession([FakeResponse(200, _payload("brave_page0.json"))])
-    seen: list[Any] = []
-    original_get = session.get
-
-    def get(url: str, **kwargs: Any) -> FakeResponse:
-        seen.append(getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE))
-        return original_get(url, **kwargs)
-
-    session.get = get  # type: ignore[method-assign]
-    client = BraveSearchClient(
-        FAKE_KEY,
-        session_factory=lambda: session,
-        sleep=lambda _s: None,
-        monotonic=lambda: 1000.0,
-        resolve_dns=True,
-    )
-    client.search_page("dentists in pune", 0)
-    assert seen == [[f"{host}:443:93.184.216.34"]]
-    assert not hasattr(session, "curl_options")
-
-
-def test_rate_limited_then_success_honours_retry_after() -> None:
-    sleeps: list[float] = []
-    session = FakeSession(
-        [
-            FakeResponse(429, _payload("brave_rate_limited.json"), {"Retry-After": "7"}),
-            FakeResponse(200, _payload("brave_page1.json")),
-        ]
-    )
-    client = _client(session, sleeps)
-    page = client.search_page(QUERY, 1)
-    assert len(page.results) == 2
-    assert page.more_results_available is False
-    assert client.requests_used == 2
-    assert 7.0 in sleeps
-
-
-def test_retry_after_is_capped_at_120_seconds() -> None:
-    sleeps: list[float] = []
-    session = FakeSession(
-        [
-            FakeResponse(429, _payload("brave_rate_limited.json"), {"Retry-After": "9999"}),
-            FakeResponse(200, _payload("brave_page1.json")),
-        ]
-    )
-    _client(session, sleeps).search_page(QUERY, 0)
-    assert 120.0 in sleeps
-    assert max(sleeps) == 120.0
-
-
-def test_rate_limited_gives_up_after_three_attempts() -> None:
-    session = FakeSession([FakeResponse(429, _payload("brave_rate_limited.json"))] * 3)
-    client = _client(session, max_requests=10)
-    with pytest.raises(SearchProviderError, match="after 3 attempts") as info:
-        client.search_page(QUERY, 0)
-    assert len(session.calls) == 3
-    assert FAKE_KEY not in str(info.value)
-
-
-@pytest.mark.parametrize(
-    ("status", "fixture", "expected"),
-    [
-        (429, "brave_quota_limited.json", "QUOTA_LIMITED"),
-        (422, "brave_token_invalid.json", "SUBSCRIPTION_TOKEN_INVALID"),
-        (404, "brave_subscription_not_found.json", "SUBSCRIPTION_NOT_FOUND"),
-    ],
-)
-def test_permanent_errors_raise_without_retry(status: int, fixture: str, expected: str) -> None:
-    sleeps: list[float] = []
-    session = FakeSession([FakeResponse(status, _payload(fixture))])
-    client = _client(session, sleeps, max_requests=10)
-    with pytest.raises(SearchProviderError, match=expected) as info:
-        client.search_page(QUERY, 0)
-    assert len(session.calls) == 1
-    assert sleeps == []
-    assert FAKE_KEY not in str(info.value)
-
-
-def test_request_budget_counts_retries() -> None:
-    sleeps: list[float] = []
-    session = FakeSession(
-        [
-            FakeResponse(429, _payload("brave_rate_limited.json"), {"Retry-After": "60"}),
-            FakeResponse(200, _payload("brave_page0.json")),
-        ]
-    )
-    client = _client(session, sleeps, max_requests=1)
-    # No budget left for a retry: stop immediately, never sleep for Retry-After.
-    with pytest.raises(SearchRateLimited, match="budget of 1"):
-        client.search_page(QUERY, 0)
-    assert len(session.calls) == 1
-    assert client.requests_used == 1
-    assert sleeps == []
-
-
-def test_5xx_without_budget_stops_without_sleeping() -> None:
-    sleeps: list[float] = []
-    session = FakeSession([FakeResponse(503, b"{}")])
-    client = _client(session, sleeps, max_requests=1)
-    with pytest.raises(SearchBudgetExhausted):
-        client.search_page(QUERY, 0)
-    assert sleeps == []
-
-
-def test_quota_limited_raises_rate_limited() -> None:
-    session = FakeSession([FakeResponse(429, _payload("brave_quota_limited.json"))])
-    with pytest.raises(SearchRateLimited, match="QUOTA_LIMITED"):
-        _client(session, max_requests=10).search_page(QUERY, 0)
-
-
-def test_network_error_message_scrubs_key() -> None:
-    session = FakeSession([RuntimeError(f"boom token={FAKE_KEY}")] * 3)
-    client = _client(session, max_requests=10)
-    with pytest.raises(SearchProviderError) as info:
-        client.search_page(QUERY, 0)
-    assert FAKE_KEY not in str(info.value)
-    assert "***" in str(info.value)
-    assert info.value.__cause__ is None
-
-
-def test_pacing_waits_at_least_one_second_between_calls() -> None:
-    sleeps: list[float] = []
-    session = FakeSession(
-        [
-            FakeResponse(200, _payload("brave_page0.json")),
-            FakeResponse(200, _payload("brave_page1.json")),
-        ]
-    )
-    client = _client(session, sleeps, clock=lambda: 50.0)
-    client.search_page(QUERY, 0)
-    client.search_page(QUERY, 1)
-    assert sleeps == [1.0]
-
-
-def test_query_and_offset_limits() -> None:
-    client = _client(FakeSession([]))
-    with pytest.raises(ValueError, match="600"):
-        client.search_page("x" * 601, 0)
-    with pytest.raises(ValueError, match="75 words"):
-        client.search_page(" ".join(["w"] * 76), 0)
-    with pytest.raises(ValueError, match="offset"):
-        client.search_page(QUERY, 10)
-
-
-def test_make_search_provider_requires_key_and_supported_provider(
+def test_make_search_provider_requires_key_and_returns_serper(
     make_settings: Callable[..., Settings],
 ) -> None:
     with pytest.raises(SearchProviderError, match=r"Set SEARCH_API_KEY in \.env"):
-        make_search_provider(
-            make_settings(search_provider="brave", search_api_key=None), max_requests=3
-        )
-    with pytest.raises(SearchProviderError, match="not supported yet"):
-        make_search_provider(
-            make_settings(search_provider="tavily", search_api_key="k"), max_requests=3
-        )
-    provider = make_search_provider(
-        make_settings(search_provider="brave", search_api_key=FAKE_KEY), max_requests=3
-    )
-    assert isinstance(provider, BraveSearchClient)
-    assert FAKE_KEY not in repr(provider)
-    serper = make_search_provider(
-        make_settings(search_provider="serper", search_api_key=FAKE_KEY), max_requests=3
-    )
+        make_search_provider(make_settings(search_api_key=None), max_requests=3)
+    serper = make_search_provider(make_settings(search_api_key=FAKE_KEY), max_requests=3)
     assert isinstance(serper, SerperSearchClient)
     assert FAKE_KEY not in repr(serper)
     serper.close()
@@ -397,8 +160,8 @@ def test_serper_request_headers_body_and_key_never_leaks(
     assert call["allow_redirects"] is False
     assert call["timeout"] == 20.0
     assert page.provider == "serper"
-    assert page.more_results_available is False
-    assert len(page.results) == 4
+    assert page.more_results_available is True
+    assert len(page.results) == 20
     assert page.results[1].title == "Web Development Services | Acme Soft"
     assert "<strong>" not in page.results[1].description
     assert client.requests_used == 1
@@ -469,6 +232,89 @@ def test_serper_rate_limited_then_success_honours_retry_after() -> None:
     assert len(page.results) == 2
     assert client.requests_used == 2
     assert 7.0 in sleeps
+
+
+def test_serper_retry_after_is_capped_at_120_seconds() -> None:
+    sleeps: list[float] = []
+    session = FakeSession(
+        [
+            FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "9999"}),
+            FakeResponse(200, _payload("serper_page1.json")),
+        ]
+    )
+    _serper_client(session, sleeps).search_page(QUERY, 0)
+    assert 120.0 in sleeps
+    assert max(sleeps) == 120.0
+
+
+def test_serper_pacing_waits_at_least_one_second_between_calls() -> None:
+    sleeps: list[float] = []
+    session = FakeSession(
+        [
+            FakeResponse(200, _payload("serper_page0.json")),
+            FakeResponse(200, _payload("serper_page1.json")),
+        ]
+    )
+    client = _serper_client(session, sleeps, clock=lambda: 50.0)
+    client.search_page(QUERY, 0)
+    client.search_page(QUERY, 1)
+    assert sleeps == [1.0]
+
+
+def test_serper_query_and_offset_limits() -> None:
+    client = _serper_client(FakeSession([]))
+    with pytest.raises(ValueError, match="600"):
+        client.search_page("x" * 601, 0)
+    with pytest.raises(ValueError, match="75 words"):
+        client.search_page(" ".join(["w"] * 76), 0)
+    with pytest.raises(ValueError, match="offset"):
+        client.search_page(QUERY, 10)
+
+
+def test_serper_idn_endpoint_is_sent_ascii_and_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curl_cffi.const import CurlOpt
+
+    from scrape_excel_pipeline.discovery import search as search_module
+
+    monkeypatch.setattr(search_module, "SERPER_SEARCH_URL", "https://stra\u00dfe.de/search")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda h, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
+    )
+    session = FakeSession([FakeResponse(200, _payload("serper_page0.json"))])
+    seen: list[list[str]] = []
+    original_post = session.post
+
+    def post(url: str, **kwargs: Any) -> FakeResponse:
+        resolve = getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE, [])
+        seen.append([entry.split(":", 1)[0] for entry in resolve])
+        return original_post(url, **kwargs)
+
+    session.post = post  # type: ignore[method-assign]
+    client = SerperSearchClient(
+        FAKE_KEY,
+        session_factory=lambda: session,
+        sleep=lambda _s: None,
+        monotonic=lambda: 1000.0,
+        resolve_dns=True,
+    )
+    client.search_page(QUERY, 0)
+    assert session.calls[0]["url"] == "https://strasse.de/search"
+    assert seen == [["strasse.de"]]
+
+
+def test_serper_default_session_ignores_environment_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    client = SerperSearchClient(FAKE_KEY)
+    try:
+        assert client._get_session().trust_env is False
+    finally:
+        client.close()
 
 
 def test_serper_rate_limited_gives_up_after_three_attempts() -> None:
@@ -543,23 +389,17 @@ def test_fixture_provider_serves_serper_payload(tmp_path: Path) -> None:
     assert page.results[0].url == "https://acmesoft.test/contact-us"
 
 
-def test_rate_limited_message_per_provider() -> None:
-    assert rate_limited_message("serper") == SERPER_RATE_LIMITED_MESSAGE
-    assert rate_limited_message("BRAVE") == RATE_LIMITED_MESSAGE
-    assert "rate limited" in rate_limited_message("other")
-
-
 # ---------------------------------------------------------------- candidates
 def _fixture_results(name: str, offset: int = 0) -> tuple[SearchResult, ...]:
     payload = json.loads((DISCOVERY / name).read_text(encoding="utf-8"))
-    results, _ = parse_brave_payload(payload, QUERY, offset)
+    results, _ = parse_serper_payload(payload, QUERY, offset)
     return results
 
 
 def test_candidates_filter_dedupe_and_name() -> None:
-    results = _fixture_results("brave_page0.json") + _fixture_results("brave_page1.json", 1)
+    results = _fixture_results("serper_page0.json") + _fixture_results("serper_page1.json", 1)
     built = build_candidates(results, limit=30)
-    assert built.results_seen == 13
+    assert built.results_seen == 22
     assert [c.website_url for c in built.candidates] == [
         "https://acmesoft.test/",
         "https://nimbuslabs.test/",
@@ -574,7 +414,7 @@ def test_candidates_filter_dedupe_and_name() -> None:
     ]
     assert built.candidates[0].rank == 2
     assert dict(built.dropped) == {
-        "directory_or_social": 6,
+        "directory_or_social": 15,
         "listing_or_media": 1,
         "duplicate_domain": 2,
     }
@@ -599,25 +439,24 @@ def test_candidates_limit_and_subdomain_homepage() -> None:
 
 
 @pytest.mark.parametrize(
-    ("title", "profile", "root", "expected"),
+    ("title", "root", "expected"),
     [
-        ("Top IT Company | Acme Soft", "", "acmesoft.in", "Acme Soft"),
-        ("Nimbus Labs - Cloud Software", "nimbuslabs.test", "nimbuslabs.test", "Nimbus Labs"),
-        ("Acme :: Software Services :: India", "", "zzz.com", "Acme"),
-        ("Home", "", "foo-bar.com", "Foo Bar"),
-        ("", "", "foo.com", "Foo"),
-        ("Whatever | X", "Profile Name", "x.com", "Profile Name"),
-        ("Welcome \u2013 Kite Systems", "", "kitesys.com", "Kite Systems"),
+        ("Top IT Company | Acme Soft", "acmesoft.in", "Acme Soft"),
+        ("Nimbus Labs - Cloud Software", "nimbuslabs.test", "Nimbus Labs"),
+        ("Acme :: Software Services :: India", "zzz.com", "Acme"),
+        ("Home", "foo-bar.com", "Foo Bar"),
+        ("", "foo.com", "Foo"),
+        ("Welcome \u2013 Kite Systems", "kitesys.com", "Kite Systems"),
     ],
 )
-def test_guess_company_name(title: str, profile: str, root: str, expected: str) -> None:
-    assert guess_company_name(title, profile, root) == expected
+def test_guess_company_name(title: str, root: str, expected: str) -> None:
+    assert guess_company_name(title, root) == expected
 
 
 def test_catalog_csv_round_trips_and_is_safe(tmp_path: Path) -> None:
     results = [
         SearchResult(QUERY, 0, 1, "https://acmesoft.test/x", "=HYPERLINK(1) | Acme Soft"),
-        SearchResult(QUERY, 0, 2, "https://evil.test/?e=bob@evil.test", "-2+3", "", "+Evil"),
+        SearchResult(QUERY, 0, 2, "https://evil.test/?e=bob@evil.test", "-2+3", ""),
         SearchResult(QUERY, 0, 3, "https://dde-tech.test/", "DDE Tech"),
     ]
     built = build_candidates(results, limit=5)
@@ -632,7 +471,7 @@ def test_catalog_csv_round_trips_and_is_safe(tmp_path: Path) -> None:
             assert not value.startswith(("=", "+", "-", "@", "\uff1d"))
     # Formula leads are neutralised by prefixing ', never stripped.
     assert rows[0]["website_title"] == "'=HYPERLINK(1) | Acme Soft"
-    assert rows[1]["company_name"] == "'+Evil"
+    assert rows[1]["company_name"] == "'-2+3"
     assert rows[1]["website_title"] == "'-2+3"
     assert rows[0]["niche"] == "'=IT niche"
     catalog = load_catalog(path)
@@ -657,16 +496,14 @@ def test_catalog_csv_round_trips_and_is_safe(tmp_path: Path) -> None:
         "https://under_score.test/",
     ],
 )
-def test_parse_brave_payload_drops_unsafe_urls(url: str, tmp_path: Path) -> None:
+def test_parse_serper_payload_drops_unsafe_urls(url: str, tmp_path: Path) -> None:
     payload = {
-        "web": {
-            "results": [
-                {"title": "=1+2", "url": url},
-                {"title": "Good", "url": "https://good.test/"},
-            ]
-        }
+        "organic": [
+            {"title": "=1+2", "link": url},
+            {"title": "Good", "link": "https://good.test/"},
+        ]
     }
-    results, _ = parse_brave_payload(payload, QUERY, 0)
+    results, _ = parse_serper_payload(payload, QUERY, 0)
     assert [r.url for r in results] == ["https://good.test/"]
     # Even if such a result reached candidate building, it is dropped as invalid.
     built = build_candidates([SearchResult(QUERY, 0, 1, url, "=1+2")], limit=5)
@@ -674,16 +511,14 @@ def test_parse_brave_payload_drops_unsafe_urls(url: str, tmp_path: Path) -> None
     assert built.dropped["invalid_url"] == 1
 
 
-def test_parse_brave_payload_keeps_idna_hosts() -> None:
+def test_parse_serper_payload_keeps_idna_hosts() -> None:
     payload = {
-        "web": {
-            "results": [
-                {"title": "A", "url": "https://b\u00fccher.test/"},
-                {"title": "B", "url": "https://xn--bcher-kva.example/"},
-            ]
-        }
+        "organic": [
+            {"title": "A", "link": "https://b\u00fccher.test/"},
+            {"title": "B", "link": "https://xn--bcher-kva.example/"},
+        ]
     }
-    results, _ = parse_brave_payload(payload, QUERY, 0)
+    results, _ = parse_serper_payload(payload, QUERY, 0)
     assert len(results) == 2
 
 
@@ -710,11 +545,18 @@ def test_slug_and_queries() -> None:
 def _write_pages(directory: Path, pages: list[tuple[list[str], bool]]) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     for index, (urls, more) in enumerate(pages):
-        payload = {
-            "query": {"more_results_available": more},
-            "web": {"results": [{"title": url, "url": url} for url in urls]},
-        }
-        (directory / f"page-{index}.json").write_text(json.dumps(payload), encoding="utf-8")
+        organic = [{"title": url, "link": url} for url in urls]
+        if more and len(organic) < 20:
+            for n in range(20 - len(organic)):
+                organic.append(
+                    {
+                        "title": f"Filler {n}",
+                        "link": f"https://www.linkedin.com/company/filler-{index}-{n}",
+                    }
+                )
+        (directory / f"page-{index}.json").write_text(
+            json.dumps({"organic": organic}), encoding="utf-8"
+        )
     return directory
 
 
@@ -799,42 +641,7 @@ def test_no_candidates_status(
 
 def test_missing_key_fails_fast(make_settings: Callable[..., Settings], clock: Any) -> None:
     with pytest.raises(SearchProviderError, match=r"Set SEARCH_API_KEY in \.env"):
-        _finder(make_settings(search_provider="brave", search_api_key=None), clock).run(
-            FindOptions(niche="IT companies")
-        )
-
-
-def test_brave_bronze_archive_has_no_key_or_personal_email(
-    make_settings: Callable[..., Settings], clock: Any
-) -> None:
-    settings = make_settings()
-    session = FakeSession(
-        [
-            FakeResponse(200, _payload("brave_page0.json")),
-            FakeResponse(200, _payload("brave_page1.json")),
-        ]
-    )
-    provider = _client(session)
-    summary = _finder(settings, clock, provider=provider).run(
-        FindOptions(niche="IT companies", location="Ahmedabad", dry_run=True)
-    )
-    assert summary.requests_used == 2
-    files = list((settings.bronze_dir / "discovery").rglob("raw.jsonl.gz"))
-    assert len(files) == 1
-    text = gzip.decompress(files[0].read_bytes()).decode("utf-8")
-    assert FAKE_KEY not in text
-    assert "john.smith" not in text
-    lines = [json.loads(line) for line in text.splitlines()]
-    assert len(lines) == 2
-    for record in lines:
-        assert "response" not in record
-        for result in record["results"]:
-            assert set(result) <= {"rank", "url", "title", "host", "kept", "drop_reason"}
-    for key in ('"description"', '"profile"', '"extra_snippets"'):
-        assert key not in text
-    for path in settings.data_dir.rglob("*"):
-        if path.is_file() and path.suffix != ".gz":
-            assert FAKE_KEY.encode() not in path.read_bytes()
+        _finder(make_settings(search_api_key=None), clock).run(FindOptions(niche="IT companies"))
 
 
 def test_serper_bronze_archive_uses_provider_and_drops_snippets(
@@ -843,18 +650,24 @@ def test_serper_bronze_archive_uses_provider_and_drops_snippets(
     settings = make_settings()
     session = FakeSession([FakeResponse(200, _payload("serper_page0.json"))])
     summary = _finder(settings, clock, provider=_serper_client(session)).run(
-        FindOptions(niche="IT companies", location="Ahmedabad", dry_run=True)
+        FindOptions(niche="IT companies", location="Ahmedabad", pages=1, dry_run=True)
     )
     assert summary.status == "dry_run"
     assert summary.requests_used == 1
     files = list((settings.bronze_dir / "discovery").rglob("raw.jsonl.gz"))
     assert len(files) == 1
     text = gzip.decompress(files[0].read_bytes()).decode("utf-8")
-    record = json.loads(text.splitlines()[0])
+    lines = [json.loads(line) for line in text.splitlines()]
+    assert len(lines) == 1
+    record = lines[0]
     assert record["provider"] == "serper"
+    assert "response" not in record
+    for result in record["results"]:
+        assert set(result) <= {"rank", "url", "title", "host", "kept", "drop_reason"}
+    for key in ('"description"', '"profile"', '"snippet"', '"extra_snippets"'):
+        assert key not in text
     assert FAKE_KEY not in text
     assert "john.smith" not in text
-    assert "snippet" not in text
 
 
 PERSON_PATH = "/in/ravi-patel-9a1b2c"
@@ -869,24 +682,18 @@ def test_bronze_minimizes_person_results(
     pages = tmp_path / "search"
     pages.mkdir()
     payload = {
-        "query": {"more_results_available": False},
-        "web": {
-            "results": [
-                {
-                    "title": PERSON_TITLE,
-                    "url": f"https://in.linkedin.com{PERSON_PATH}",
-                    "description": f"Ravi Patel, call {PERSON_PHONE}",
-                    "extra_snippets": [f"Mobile {PERSON_PHONE}"],
-                    "profile": {"name": "Ravi Patel"},
-                },
-                {
-                    "title": "Acme Soft | IT Services",
-                    "url": "https://acmesoft.test/about",
-                    "description": f"Founder Ravi Patel {PERSON_PHONE}",
-                    "profile": {"name": "Acme Soft"},
-                },
-            ]
-        },
+        "organic": [
+            {
+                "title": PERSON_TITLE,
+                "link": f"https://in.linkedin.com{PERSON_PATH}",
+                "snippet": f"Ravi Patel, call {PERSON_PHONE}",
+            },
+            {
+                "title": "Acme Soft | IT Services",
+                "link": "https://acmesoft.test/about",
+                "snippet": f"Founder Ravi Patel {PERSON_PHONE}",
+            },
+        ]
     }
     (pages / "page-0.json").write_text(json.dumps(payload), encoding="utf-8")
     _finder(settings, clock).run(FindOptions(niche="n", offline_search_dir=pages, dry_run=True))
@@ -921,9 +728,9 @@ def test_find_rate_limited_without_results(
 ) -> None:
     sleeps: list[float] = []
     session = FakeSession(
-        [FakeResponse(429, _payload("brave_rate_limited.json"), {"Retry-After": "60"})]
+        [FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "60"})]
     )
-    provider = _client(session, sleeps, max_requests=1)
+    provider = _serper_client(session, sleeps, max_requests=1)
     summary = _finder(make_settings(), clock, provider=provider).run(
         FindOptions(niche="IT companies", pages=1)
     )
@@ -1132,7 +939,6 @@ def _cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CONFIG_PATH", str(REPO_ROOT / "config" / "targets.yaml"))
     monkeypatch.setenv("LOG_LEVEL", "WARNING")
     monkeypatch.setenv("MIN_DELAY_S", "0")
-    monkeypatch.setenv("SEARCH_PROVIDER", "brave")
     monkeypatch.setenv("SEARCH_API_KEY", "")
     monkeypatch.chdir(REPO_ROOT)
     return data_dir
@@ -1215,25 +1021,6 @@ def test_cli_find_no_candidates_exits_1(_cli_env: Path, tmp_path: Path) -> None:
 
 def test_cli_find_rate_limited_exits_1(_cli_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     session = FakeSession(
-        [FakeResponse(429, _payload("brave_quota_limited.json"), {"Retry-After": "60"})]
-    )
-
-    def provider(settings: Settings, **kwargs: Any) -> BraveSearchClient:
-        return _client(session, max_requests=kwargs["max_requests"])
-
-    monkeypatch.setattr(find_module, "make_search_provider", provider)
-    result = CliRunner().invoke(app, ["find", "IT companies", "--pages", "1"])
-    assert result.exit_code == 1
-    assert "-> rate_limited" in result.output
-    assert RATE_LIMITED_MESSAGE in result.output
-    assert "no usable company websites" not in result.output
-
-
-def test_cli_find_serper_rate_limited_message(
-    _cli_env: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("SEARCH_PROVIDER", "serper")
-    session = FakeSession(
         [FakeResponse(429, _payload("serper_rate_limited.json"), {"Retry-After": "60"})]
     )
 
@@ -1244,7 +1031,7 @@ def test_cli_find_serper_rate_limited_message(
     result = CliRunner().invoke(app, ["find", "IT companies", "--pages", "1"])
     assert result.exit_code == 1
     assert "-> rate_limited" in result.output
-    assert SERPER_RATE_LIMITED_MESSAGE in result.output
+    assert RATE_LIMITED_MESSAGE in result.output
     assert "no usable company websites" not in result.output
 
 
@@ -1259,7 +1046,7 @@ def test_fixture_dir_is_self_contained(tmp_path: Path) -> None:
     copy = tmp_path / "d"
     shutil.copytree(DISCOVERY, copy)
     provider = FixtureSearchProvider(copy, max_requests=2)
-    assert len(provider.search_page(QUERY, 0).results) == 11
+    assert len(provider.search_page(QUERY, 0).results) == 20
     assert provider.search_page(QUERY, 1).more_results_available is False
     with pytest.raises(SearchBudgetExhausted):
         provider.search_page(QUERY, 2)
@@ -1287,7 +1074,7 @@ def test_find_live_lock_refuses_before_any_search(
     _lock_sqlite_store(settings, clock)
     session = FakeSession([])  # any search request would raise IndexError
     with pytest.raises(RunLockedError, match=f"db unlock --store {NICHE_STORE} --backend sqlite"):
-        _finder(settings, clock, provider=_client(session)).run(_niche_options())
+        _finder(settings, clock, provider=_serper_client(session)).run(_niche_options())
     assert session.calls == []
     assert not (settings.data_dir / "discovery").exists()
     assert not (settings.bronze_dir / "discovery").exists()
@@ -1304,7 +1091,9 @@ def test_find_live_duckdb_lock_refuses_before_any_search(
     )
     session = FakeSession([])
     with pytest.raises(RunLockedError, match=f"db unlock --store {NICHE_STORE} --backend duckdb"):
-        _finder(settings, clock, provider=_client(session)).run(_niche_options(backend="duckdb"))
+        _finder(settings, clock, provider=_serper_client(session)).run(
+            _niche_options(backend="duckdb")
+        )
     assert session.calls == []
     assert not db.exists()
     assert not (settings.data_dir / "discovery").exists()
@@ -1358,7 +1147,7 @@ def test_find_rejects_unknown_backend_before_search(
 ) -> None:
     session = FakeSession([])
     with pytest.raises(ValueError, match="Unsupported contacts storage backend"):
-        _finder(make_settings(), clock, provider=_client(session)).run(
+        _finder(make_settings(), clock, provider=_serper_client(session)).run(
             _niche_options(backend="postgres")
         )
     assert session.calls == []
@@ -1370,8 +1159,8 @@ def test_cli_find_live_lock_exits_1(_cli_env: Path, monkeypatch: pytest.MonkeyPa
         store.acquire_run_lock("other-run", now_utc=utcnow(), ttl_hours=6)
     session = FakeSession([])
 
-    def provider(settings: Settings, **kwargs: Any) -> BraveSearchClient:
-        return _client(session, max_requests=kwargs["max_requests"])
+    def provider(settings: Settings, **kwargs: Any) -> SerperSearchClient:
+        return _serper_client(session, max_requests=kwargs["max_requests"])
 
     monkeypatch.setattr(find_module, "make_search_provider", provider)
     result = CliRunner().invoke(app, ["find", "IT companies", "--location", "Ahmedabad"])
@@ -1380,51 +1169,3 @@ def test_cli_find_live_lock_exits_1(_cli_env: Path, monkeypatch: pytest.MonkeyPa
     assert f"scrape-tool db unlock --store {NICHE_STORE}" in result.output
     assert session.calls == []
     assert not (_cli_env / "discovery").exists()
-
-
-def test_brave_idn_endpoint_is_sent_ascii_and_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
-    from curl_cffi.const import CurlOpt
-
-    from scrape_excel_pipeline.discovery import search as search_module
-
-    monkeypatch.setattr(
-        search_module, "BRAVE_WEB_SEARCH_URL", "https://stra\u00dfe.de/res/v1/web/search"
-    )
-    monkeypatch.setattr(
-        socket,
-        "getaddrinfo",
-        lambda h, port, type=0: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
-        ],
-    )
-    session = FakeSession([FakeResponse(200, _payload("brave_page0.json"))])
-    seen: list[list[str]] = []
-    original_get = session.get
-
-    def get(url: str, **kwargs: Any) -> FakeResponse:
-        resolve = getattr(session, "curl_options", {}).get(CurlOpt.RESOLVE, [])
-        seen.append([entry.split(":", 1)[0] for entry in resolve])
-        return original_get(url, **kwargs)
-
-    session.get = get  # type: ignore[method-assign]
-    client = BraveSearchClient(
-        FAKE_KEY,
-        session_factory=lambda: session,
-        sleep=lambda _s: None,
-        monotonic=lambda: 1000.0,
-        resolve_dns=True,
-    )
-    client.search_page("dentists in pune", 0)
-    assert session.calls[0]["url"] == "https://strasse.de/res/v1/web/search"
-    assert seen == [["strasse.de"]]
-
-
-def test_brave_default_session_ignores_environment_proxies(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
-    client = BraveSearchClient(FAKE_KEY)
-    try:
-        assert client._get_session().trust_env is False
-    finally:
-        client.close()

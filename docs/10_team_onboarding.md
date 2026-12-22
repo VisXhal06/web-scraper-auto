@@ -23,7 +23,7 @@ form there. On Linux/macOS, also swap `\` for `/` in paths and `Copy-Item` for
 
 ## 1. What this tool does
 
-1. It finds company websites for a niche (Serper or Brave Search), or reads a company
+1. It finds company websites for a niche (Serper Search), or reads a company
    CSV, or scrapes a configured site through a template.
 2. It fetches pages politely: SSRF checks, robots.txt, pacing, retries.
 3. It cleans and validates every row (Pydantic, dedupe, Pandera, recall gate).
@@ -32,7 +32,7 @@ form there. On Linux/macOS, also swap `\` for `/` in paths and `Copy-Item` for
    also score a Gold file against a reference CSV. Runtime cost: 0 LLM calls.
 
 ```text
-  find NICHE ----> search (Serper/Brave) ----> catalog CSV (data/discovery/<slug>/)
+  find NICHE ----> search (Serper) ----> catalog CSV (data/discovery/<slug>/)
                                                     |
   contacts --catalog CSV ---------------------------+
                                                     v
@@ -102,8 +102,7 @@ Tick each box in order.
 
   | Key | Needed for | Notes |
   | --- | --- | --- |
-  | `SEARCH_API_KEY` | `find` (live search) | Serper (default) or Brave API key. Ask the owner; do not create a second account. |
-  | `SEARCH_PROVIDER` | `find` | Leave as `serper` (default, 2,500 free queries) or set `brave`. |
+  | `SEARCH_API_KEY` | `find` (live search) | Serper API key. Ask the owner; do not create a second account. |
   | `ALERT_WEBHOOK_URL` | optional failure alerts | Discord/Telegram webhook. |
 
   Never commit `.env`. Never paste a key into chat, an issue, a PR, a log, or
@@ -198,9 +197,9 @@ people agree.
 
 ### a) Find a niche (search -> contacts -> Gold)
 
-Needs `SEARCH_API_KEY` in `.env` with `SEARCH_PROVIDER=serper` (default; 2,500
-free queries, no card) or `brave` (paid). Each search page is one request
-(`--pages`, default 3, max 10, is the whole budget for the run).
+Needs `SEARCH_API_KEY` in `.env` from https://serper.dev (2,500 free queries,
+no card). Each search page is one request (`--pages`, default 3, max 10, is the
+whole budget for the run).
 
 1. Practise offline first (no key, no cost):
 
@@ -522,8 +521,8 @@ Full list: [AGENTS.md](../AGENTS.md).
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `uv run pytest`, `uv run mypy` or `uv run scrape-tool` fails with an Application Control / policy block error | Windows Application Control blocks the launchers | Use `uv run python -m pytest ...`, `uv run python -m mypy ...`, `uv run python -m scrape_excel_pipeline.cli ...` |
-| `Error: Set SEARCH_API_KEY in .env (API key for SEARCH_PROVIDER)` | `find` without a key and without `--offline-search-fixtures` | Add the key to `.env` (ask the owner), or practise offline with `--offline-search-fixtures tests\fixtures\discovery` |
-| `Serper rate limited (or free queries exhausted); try later`, status `rate_limited`, or `rate_limited=yes` | Serper answered 429 (after 3 attempts) or the 2,500 free queries are used up | Wait and re-run. Check usage in the Serper dashboard. Use a lower `--pages`. Do not loop retries. Brave's equivalent message is "Brave rate limited (or quota exhausted); try later". |
+| `Error: Set SEARCH_API_KEY in .env (Serper API key)` | `find` without a key and without `--offline-search-fixtures` | Add the key to `.env` (ask the owner), or practise offline with `--offline-search-fixtures tests\fixtures\discovery` |
+| `Serper rate limited (or free queries exhausted); try later`, status `rate_limited`, or `rate_limited=yes` | Serper answered 429 (after 3 attempts) or the 2,500 free queries are used up | Wait and re-run. Check usage in the Serper dashboard. Use a lower `--pages`. Do not loop retries. |
 | `... is locked by run '<id>' (<host/pid>) until <time>` (RunLockedError, exit 1) | Another run holds that Silver store or template DB. `find` reports it before any search request. | Wait for the other run. Then `db unlock --store <name>` (or `-t <template>`) shows the lock and clears it if expired. Use `--force` only if the owning process is dead. |
 | `-> aborted_gate` with `gate: Quality gate failed: N rows is a X% drop vs 7-day median M (max allowed 25%)`, or `N clean rows (minimum 1)` | Recall gate: far fewer clean rows than the 7-day baseline. Silver and Gold were not written, and the old Gold is intact. | Check `failed` (robots, soft blocks, network), whether the site changed markup (recipe e), whether `--limit`/`--pages`/queries changed, and `Quarantine_Log` reasons. Fix the cause, then re-run. Never lower the gate. |
 | `Blocked by robots.txt for <url>` in dead letters / failed count up | The site's robots.txt disallows our user agent, or robots could not be read (fail closed) | Respect it. Drop the source or URL. Do not work around it. |
